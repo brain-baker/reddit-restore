@@ -1,10 +1,27 @@
 # Changelog
- 
+
+## v2.0
+
+Reddit Restore 2.0 is a ground-up rewrite of the restoration engine.
+
+- Restores deleted or removed posts, comments, usernames, avatars, and media in place on new and old Reddit.
+- Rebuilds the archived comment tree with native nesting and no duplicate restorations.
+- Matches desktop Reddit's threadlines: a parent's line ends at the last restored reply's elbow, and the click strip below that elbow collapses the restored reply, not its parent.
+- Keeps old Reddit's native look: no avatars, karma icons, or new-UI controls inside restored comments.
+- Uses Arctic Shift first and PullPush fallback, with live-thread JSON and deleted-stub support.
+- Restores images, galleries, GIFs, videos, Redgifs, and missing-media source links.
+- Lazy archive loading, request coalescing, a local cache, and viewport-scoped layout work keep large threads responsive.
+- Adds rate-limit and verification resilience, a failure-safe status pill, and a restored/original view toggle.
+- Removes arbitrary comment limits and filler placeholders.
+- Restores `[deleted by user]` and `[removed by moderator]` post titles, including after internal Reddit navigation.
+- Shift-clicking the status pill now clears the cached post and archive before rescanning.
+
 ## v1.8
 
+- Fixed redundant post text body and media restoration when only the author's account/username is deleted but the post contents themselves are still active and visible.
 - Fixed missing/restored comment collapsing behavior on New Reddit by wrapping them in custom collapsible elements with a tagline, a collapse/expand toggle button `[-]` / `[+]`, and nested replies container.
 - Fixed collapsed comment visibility on Old Reddit by hiding only the restored comment body when collapsed, keeping the tagline and expander button visible and clickable.
-- Fixed New Reddit child comment visibility by binding event listeners to the native `<details>` element's `toggle` event in `<shreddit-comment>` shadow DOMs, ensuring children are instantly hidden/revealed on collapse/expand.
+- Optimized New Reddit child comment collapse performance by removing heavy event listeners, shadow DOM queries, and recursive DOM parent-traversal, relying instead on highly efficient native CSS selectors (`shreddit-comment[collapsed="true"]`) to hide nested child replies instantly.
 - Fixed duplicate media previews inside posts and comments by using a `DOMParser`-based approach inside `addLinkMediaPreviews` to detect and filter out already-rendered media URLs.
 - Fixed width overflow issues on both Old and New Reddit by setting `max-width: 100% !important`, adding horizontal scroll wrapper capabilities (`overflow-x: auto`) for large tables, and enforcing wrapping using `word-break: break-word`.
 - Fixed child replies positioning on New Reddit by increasing the reply indentation (`margin-left: 44px`) to match native Reddit indentation aesthetics.
