@@ -1,5 +1,38 @@
 # Changelog
 
+## v2.1
+
+Old Reddit and "show more replies" fix release.
+
+- Fixed old-Reddit deleted comments never being restored: a deleted comment loses `id`, `data-fullname` and `data-type`, leaving only `data-permalink`; the comment index and id lookup now read the id from that permalink. Deleted comments are selected by `.thing.comment` instead of requiring `id^="thing_t1_"`.
+- Fixed old-Reddit posts whose author is a bare `<span>[deleted]</span>` (no `.author` link) being treated as healthy, which skipped the post archive fetch and left the body and gallery unrestored. The tagline now requires the bracketed `[deleted]`/`[removed]` marker, so a real user named `deleted` or `deleted_user` is not mistaken for a deletion.
+- Fixed old-Reddit restored comment bodies leaving the native `[removed]` text visible: the body is inserted after `.entry > .usertext` (not inside `.grayed`), and the native placeholder is hidden in restored view.
+- Fixed archive trees with a `more` node whose `children` list is shorter than its `count` being marked complete; the scan now stays open so a retry can fill the gap.
+- Reworked "show more replies": comments hidden behind the row are never injected, because Reddit is hiding them, not deleting them. The row stays visible and native. Expanding it restores deleted placeholders in place, then a delayed deep pass adds only archived comments that are still missing once Reddit has rendered the branch.
+- Hardened that gate: a row wrapped inside an actions element is still recognized, today's `<faceplate-partial><button>N more replies</button>` loader is recognized as well as the older custom element, the check uses the archived parent even when the depth cap moves the visual target, a short loading window after the click prevents a ghost appearing while Reddit renders, and only a real `continue this thread` navigation link is exempted (an inline loader whose text mentions it is not).
+- Fixed the row's detached elbow: the parent threadline now ends at the last child that draws an elbow, including the "more replies" row, and the gutter mask that covered the row's connector has been removed. "Continue this thread" navigates away and no longer blocks restoration.
+- Orphaned comments now honor their retry cooldown instead of being retried on every pass.
+- Restored posts and comments keep their distinct restore look: the red/orange left border, tinted background, `↺` label and badge are back.
+- Added DOM tests for the real old-Reddit deleted-comment markup (no id/fullname, bare `[deleted]` author, slugless permalink), complete and partial archives behind "show more replies" (nothing is injected until the row expands), two independent rows that must each be expanded, a row wrapped in an actions element, a row under one comment that must not suppress restoration in a sibling, the native row elbow and the re-marked line end after expansion, and the restored styling on both new and old Reddit.
+- Fixed the first deep scan being skipped when Reddit's rendered and declared comment counts agreed, and added a bounded automatic retry when the archive responds with a partial thread. A manual rescan now also clears the failed-request cache, the in-memory post/archive and the stored cache, and still runs when a pass is already in flight.
+- Fixed duplicate comments after SPA navigation: every pass carries a generation token, stale awaits return before touching the new post, and restored nodes are removed with the previous post's splice records instead of only nodes tagged with its id. A pass that runs before Reddit has mounted the new post now waits for it rather than writing the next post's archive into the old DOM.
+- Fixed duplicate media on posts: restored body images (which have no layout yet) and native lazy `data-src`/`srcset` images now count as already present, so the media block no longer adds a second copy.
+- Fixed Redgifs duplicating its player when two scheduled runs raced, and a failing Redgifs poster no longer replaces the whole embed before the video resolves.
+- Fixed media error handlers being attached to the whole native thread (avatars and native images); they now apply only to restored subtrees.
+- Fixed deleted post titles not restoring: the `post-title` attribute Reddit renders from is now detected and restored, an empty title element is treated as missing, and only one title element is rewritten per pass.
+- Fixed restored titles/authors re-applying while original view is active or leaking into the next post. Attribute-only restorations (`shreddit-post[author]`, `shreddit-comment[author]`) are recorded in the view toggle too.
+- Fixed restored replies staying hidden under an expanded parent: `collapsed="false"` is no longer treated as collapsed.
+- Fixed threadlines ending at a "more replies" affordance instead of the last real reply, and parent line/strip lookups no longer pick up a nested reply's own threadline.
+- Fixed `/api/info.json` probing (Reddit wraps the result in `data.children`) and archived comments being filtered as "still live" because Reddit's `more` batch ids were counted as rendered. Deleted/removed stubs now answer "not present" so they can be restored.
+- Improved deduplication: a duplicate subtree's still-connected descendants are re-pointed to the surviving copy instead of leaving a tracked ghost inside a removed duplicate, and restored-body bookkeeping looks at the recorded owner before deciding a body is gone.
+- Fixed comments being given up permanently when their direct parent was missing from a partial archive; they now attach to the nearest archived ancestor or stay retryable.
+- Fixed status-pill counts double-counting restored comment authors.
+- Fixed navigation handling: history writes with no post id no longer wipe the thread, leaving and returning to a post triggers a clean rebuild, and pending navigation retries are tracked and cleared.
+- Cleared the threadline intersection/resize observers and other per-post caches so a long browsing session does not retain every visited comment.
+- Fixed a partial or empty archive response being cached by the JSON layer for 30 minutes: the automatic scan retry replayed the same incomplete payload and never contacted the archive again. Incomplete responses are now evicted from that cache so a retry can actually improve the thread.
+- Fixed a redundant restored-media block with only a "links" list. The link list was built from every media candidate instead of the ones this pass actually restored, so a post whose media was already on the page still got an extra block.
+- Added a Chrome-driven DOM test harness under `test/` (see `test/README.md`). It runs the real userscript against synthetic new- and old-Reddit threads with mocked archives, covering restoration, injection, deduplication, media, the partial-archive retry, the original/restored toggle and SPA navigation. Run it with `node test/run.mjs`.
+
 ## v2.0
 
 Reddit Restore 2.0 is a ground-up rewrite of the restoration engine.

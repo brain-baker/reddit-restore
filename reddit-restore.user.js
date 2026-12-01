@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Restore
 // @namespace    reddit-restore
-// @version      2.0
+// @version      2.1
 // @description  Restores deleted Reddit posts, comments, usernames, avatars and media from public archives. Tree-accurate, duplicate-free, minimal UI.
 // @author       brainbaker
 // @license      MIT
@@ -34,7 +34,7 @@
   if (window.__REDDIT_RESTORE_BOOTED__) return;
   window.__REDDIT_RESTORE_BOOTED__ = true;
 
-  const VERSION = '2.0';
+  const VERSION = '2.1';
 
   /* ────────────────────────────── device ────────────────────────────── */
 
@@ -81,7 +81,7 @@
     maxNestDepth: 12,
     idleBudgetMs: DEVICE.lite ? 6 : 10,
 
-    scanMinHidden: 3,
+    scanMinHidden: 1,
     indent: 16
   };
 
@@ -161,6 +161,7 @@
     verifyPending: new Map(),
     pendingParent: new Map(),
     attempts: new Map(),
+    moreLoading: new Map(),    // reply container -> { exp, until } while a row expands
 
     archive: null,
     archivePromise: null,
@@ -176,6 +177,11 @@
     timer: null,
     deepTimer: null,
     navHooked: false,
+    navTimers: [],
+    postDetached: false,
+    awaitingPostId: null,
+    awaitTries: 0,
+    pendingForce: false,
     galleryBound: false,
     collapseBound: false,
 
@@ -189,7 +195,10 @@
     doneCheckedAt: 0,
     threadScanned: false,
     deepScheduled: false,
+    deepAttempted: false,
     scanNext: 0,
+    scanRetries: 0,
+    scanTimer: null,
     lastError: null,
     lastFailureAt: 0,
     injectDebug: null,
@@ -242,7 +251,7 @@
   }
 
   function isDeletedAuthor(text) {
-    return /^\s*(?:u\/)?\[?deleted\]?\s*$/i.test(String(text || ''));
+    return /^\s*(?:u\/)?\[?(?:deleted|removed)\]?\s*$/i.test(String(text || ''));
   }
 
   function currentPostId() {
@@ -454,6 +463,11 @@
       throw lastErr || new Error('request failed');
     },
 
+    clear() {
+      this.cache.clear();
+      this.failCache.clear();
+    },
+
     async json(url, opts = {}) {
       const ttl = opts.ttl == null ? 10 * 60 * 1000 : opts.ttl;
       const now = Date.now();
@@ -646,7 +660,7 @@ html:not(.ru-orig) [data-ru-placeholder]{display:none!important}
 .ru-gal-count{font-size:11px!important;opacity:.65;font-variant-numeric:tabular-nums}
 .ru-gal-dots{display:flex!important;gap:5px!important;align-items:center}
 .ru-gal-dot{width:7px!important;height:7px!important;min-width:7px!important;border-radius:50%!important;border:none!important;padding:0!important;margin:0!important;background:rgba(140,140,140,.5)!important;cursor:pointer!important}
-.ru-gal-dot.is-on{background:#e07a3f!important}
+.ru-gal-dot.is-on{background:currentColor!important;opacity:.9}
 @media (max-width:600px){
   .ru-restored-block{font-size:13px!important;margin:6px 0!important;padding:2px 0 2px 8px!important}
   .ru-inj{margin:5px 0!important}
@@ -705,19 +719,8 @@ shreddit-comment.ru-branch-mask::before{
   width:calc(var(--ru-root-col,24px) / 2 + 0.5px)!important;
   background:var(--color-neutral-background,Canvas)!important;
 }
-/* "More replies" is a 32px partial after the last restored child.  Mask the
-   parent gutter over it too, otherwise a short line stub remains below the
-   last elbow and runs alongside the button. */
-shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-children>.more-comments-partial:last-child{
-  position:relative!important;
-}
-shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-children>.more-comments-partial:last-child::before{
-  content:""!important;position:absolute!important;z-index:3!important;
-  top:0!important;bottom:0!important;pointer-events:none!important;
-  inset-inline-start:calc(-1 * (var(--ru-root-col,24px) / 2 + 0.5px))!important;
-  width:calc(var(--ru-root-col,24px) / 2 + 0.5px)!important;
-  background:var(--color-neutral-background,Canvas)!important;
-}
+/* Note: the "more replies" row is a real child of the comment grid and owns the
+   same elbow as a comment, so it is deliberately never masked in the gutter. */
 .ru-inj.ru-cv{content-visibility:auto!important;contain-intrinsic-size:auto 160px!important}
 
 /* Restored comments use the archived Reddit avatar when the archive has one,
@@ -783,20 +786,8 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       el.id = 'ru-enhanced-status';
       el.type = 'button';
       el.addEventListener('click', (ev) => {
-        if (ev.shiftKey) {
-          if (S.postId) {
-            Store.remove('post', S.postId);
-            Store.remove('archive', S.postId);
-          }
-          S.post = null;
-          S.archive = null;
-          S.archivePromise = null;
-          S.live = null;
-          S.threadScanned = false;
-          S.scanNext = 0;
-          S.indexFullAt = 0;
-          pass({ force: true, deep: true });
-        } else toggleView();
+        if (ev.shiftKey) hardRescan();
+        else toggleView();
       });
       (document.body || document.documentElement).appendChild(el);
     }
@@ -969,13 +960,19 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
   }
 
   function resolveGiphyGifURL(url) {
-    const m = String(url || '').match(/giphy\.com\/gifs\/(?:[a-zA-Z0-9_-]+-)?([a-zA-Z0-9]{10,20})/i);
-    return m ? `https://media.giphy.com/media/${m[1]}/giphy.gif` : url;
+    const s = String(url || '');
+    // Already a direct asset (media.giphy.com/media/<id>/giphy.gif): leave it.
+    if (/^https?:\/\/media\d*\.giphy\.com\//i.test(s) && /\.(gif|webp|mp4)(\?|#|$)/i.test(s)) return s;
+    let m = s.match(/giphy\.com\/gifs\/(?:[a-zA-Z0-9_-]+-)?([a-zA-Z0-9]{10,20})/i);
+    // giphy.com/media/<id> is a page, just like /gifs/<slug>-<id>. Without
+    // this branch the page URL went straight into <img src>, which 404s.
+    if (!m) m = s.match(/giphy\.com\/media\/([A-Za-z0-9._-]+)/i);
+    return m ? `https://media.giphy.com/media/${m[1]}/giphy.gif` : s;
   }
 
   function mediaElementHTML(url, label, existing) {
     let u = unescapeAmp(url);
-    if (/giphy\.com\/gifs\//i.test(u)) u = resolveGiphyGifURL(u);
+    if (/giphy\.com\/(?:gifs|media)\//i.test(u)) u = resolveGiphyGifURL(u);
     const type = mediaTypeFromURL(u);
     if (!type) return '';
     const key = normalizeMediaURL(u);
@@ -1143,6 +1140,9 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       if (Math.abs(dx) > 36 && Math.abs(dx) > Math.abs(dy) * 1.4) galleryStep(live, dx < 0 ? 1 : -1);
       live = null;
     }, true);
+    // A cancelled pointer (scroll, OS gesture) left `live` set, so the next
+    // unrelated pointerup elsewhere could still swipe the old gallery.
+    document.addEventListener('pointercancel', () => { live = null; }, true);
   }
 
   /* ─────────────────────────── media for posts ────────────────────────── */
@@ -1213,11 +1213,13 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     if (!cands.length) return '';
     const seen = existing || new Set();
     const embeds = [];
+    const used = [];
     for (const x of cands) {
       if (embeds.length >= CFG.mediaLimit) break;
       const key = normalizeMediaURL(x.url);
       if (seen.has(key)) continue;
       seen.add(key);
+      used.push(x);
       const u = esc(x.url);
       const cap = esc(x.label || TXT.media);
       if (x.type === 'redgifs') {
@@ -1241,9 +1243,12 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       }
       embeds.push(`<figure><a href="${u}" target="_blank" rel="noopener noreferrer"><img loading="lazy" referrerpolicy="no-referrer" src="${u}" alt="${cap}"></a><figcaption>${cap}</figcaption></figure>`);
     }
-    const links = cands.slice(0, CFG.mediaLimit + 4)
+    // Only list links for media this pass actually restored. Building the list
+    // from every candidate put a "links" block on the page even when every
+    // asset was already rendered (existing match) and no embed was added.
+    const links = used.slice(0, CFG.mediaLimit + 4)
       .map((x) => `<li><a href="${esc(x.original || x.url)}" target="_blank" rel="noopener noreferrer">${esc(x.label || TXT.link)}</a></li>`).join('');
-    if (!embeds.length && !links) return '';
+    if (!embeds.length) return '';
     const media = embeds.length > 1
       ? galleryHTML(embeds)
       : embeds.length === 1 ? `<div class="ru-media-grid">${embeds[0]}</div>` : '';
@@ -1252,8 +1257,13 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
 
   async function resolveRedgifs(root) {
     if (DEVICE.lite || !root || !root.querySelectorAll) return;
-    const boxes = [...root.querySelectorAll('[data-ru-rg]')].filter((b) => !b.hasAttribute('data-ru-rg-done'));
+    // resolveRedgifs() is scheduled through whenNear(), so two passes could
+    // both collect the same boxes before the first run executes and insert two
+    // videos. Claim the boxes synchronously.
+    const boxes = [...root.querySelectorAll('[data-ru-rg]')]
+      .filter((b) => !b.hasAttribute('data-ru-rg-done') && !b.hasAttribute('data-ru-rg-pending'));
     if (!boxes.length) return;
+    for (const box of boxes) box.setAttribute('data-ru-rg-pending', '1');
 
     const run = async () => {
       let token = '';
@@ -1264,7 +1274,10 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       for (const box of boxes) {
         const id = box.getAttribute('data-ru-rg');
         if (!id || !box.isConnected) continue;
-        box.setAttribute('data-ru-rg-done', '1');
+        if (box.hasAttribute('data-ru-rg-done') || box.querySelector('.ru-redgifs-video')) {
+          box.removeAttribute('data-ru-rg-pending');
+          continue;
+        }
         const fallback = box.getAttribute('data-ru-rg-url') || redgifsWatchURL(id);
         try {
           const j = await Net.json(CFG.redgifs + '/v2/gifs/' + encodeURIComponent(id), {
@@ -1284,12 +1297,17 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
             wrap.innerHTML = `<div class="ru-media-status">${TXT.unavailable} <a href="${esc(fallback)}" target="_blank" rel="noopener noreferrer">${TXT.open}</a></div>`;
           }, { once: true });
           wrap.appendChild(video);
-          const old = box.querySelector('.ru-media-status');
-          if (old) old.remove();
-          box.insertBefore(wrap, box.firstChild);
+          if (!box.querySelector('.ru-redgifs-video')) {
+            const old = box.querySelector('.ru-media-status');
+            if (old) old.remove();
+            box.insertBefore(wrap, box.firstChild);
+          }
+          box.setAttribute('data-ru-rg-done', '1');
         } catch (_e) {
           const st = box.querySelector('.ru-media-status');
           if (st) st.textContent = TXT.unavailable;
+        } finally {
+          box.removeAttribute('data-ru-rg-pending');
         }
       }
     };
@@ -1303,7 +1321,12 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
 
   function attachMediaFailureHandlers(root) {
     if (!root || !root.querySelectorAll) return;
+    const owned = (el, extra) => !!el.closest('.ru-inj-avatar, .ru-redgifs, ' + extra);
     root.querySelectorAll('img:not([data-ru-fallback])').forEach((img) => {
+      // Avatars and Redgifs posters have their own fallbacks. Replacing the
+      // enclosing <figure> for those removed the Redgifs box before
+      // resolveRedgifs could insert the video, and destroyed avatar layout.
+      if (owned(img, '[data-ru-kind="title"]')) return;
       img.setAttribute('data-ru-fallback', '1');
       img.addEventListener('error', () => {
         const url = (img.closest('a') && img.closest('a').href) || img.src || '';
@@ -1313,6 +1336,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       }, { once: true });
     });
     root.querySelectorAll('video:not([data-ru-fallback])').forEach((video) => {
+      if (owned(video, '')) return;
       video.setAttribute('data-ru-fallback', '1');
       video.addEventListener('error', () => {
         const url = video.currentSrc || video.src || '';
@@ -1369,6 +1393,10 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
   function flattenTree(data) {
     const out = [];
     const moreIds = [];
+    // A "more" node can omit ids entirely (children: []) while count still
+    // says how many comments are missing.  Only tracking the listed ids made
+    // such a response look complete, closing the deep scan on a partial tree.
+    let moreUnknown = false;
     const seen = new Set();
     const walk = (arr) => {
       if (!Array.isArray(arr)) return;
@@ -1377,6 +1405,8 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
         if (item.kind === 'more') {
           const kids = (item.data && item.data.children) || [];
           kids.forEach((k) => { const n = normId(k); if (n) moreIds.push(n); });
+          const count = Number(item.data && item.data.count || 0);
+          if (count > kids.length) moreUnknown = true;
           continue;
         }
         const d = item.data || item;
@@ -1398,7 +1428,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       }
     };
     walk(data);
-    return { list: out, moreIds };
+    return { list: out, moreIds, moreUnknown };
   }
 
   function hydrateArchive(list, meta) {
@@ -1419,6 +1449,8 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
 
   async function fetchCommentsByIds(ids) {
     const result = new Map();
+    const gen = S.gen;
+    const pid = S.postId;
     const uniq = [...new Set(ids.map(normId).filter(Boolean))];
     let hardErrors = 0;
 
@@ -1467,13 +1499,14 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       }
     }));
 
-    if (!result.size && hardErrors) S.lookupFailed = true;
+    if (!result.size && hardErrors && gen === S.gen && S.postId === pid) S.lookupFailed = true;
     return result;
   }
 
   async function fetchPost(id) {
     if (S.post && S.post.id === id) return S.post;
     S.postLookupFailed = false;
+    const gen = S.gen;
 
     const cached = Store.read('post', id);
     if (cached && cached.id) { S.post = cached; return cached; }
@@ -1520,34 +1553,69 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       }
     }
 
+    // Do not stamp a failure for a post the user already left; pass() would
+    // read it as this post's failure on the next run.
+    if (gen !== S.gen || S.postId !== id) return null;
     S.post = null;
     S.postLookupFailed = true;
     return null;
   }
 
-  async function fetchArchiveThread(pid) {
-    if (S.archive && S.archive.pid === pid && S.archive.threadLoaded) return S.archive;
+  async function fetchArchiveThread(pid, opts = {}) {
+    const force = !!opts.force;
+    const now = Date.now();
+    // A partial archive must not short-circuit forever. Keep serving it until
+    // retryAt, then try the network again; force (shift-click/rescan) bypasses
+    // both gates. A failed fetch leaves an empty, not-threadLoaded archive, so
+    // its cooldown is honored too instead of retrying on every pass.
+    if (!force && S.archive && S.archive.pid === pid) {
+      if (S.archive.threadLoaded && (S.archive.complete !== false || now < (S.archive.retryAt || 0))) {
+        return S.archive;
+      }
+      if (!S.archive.threadLoaded && now < (S.archive.retryAt || 0)) return S.archive;
+    }
     if (S.archivePromise && S.archivePromise.pid === pid) return S.archivePromise.promise;
     const gen = S.gen;
 
     const promise = (async () => {
+      let fallback = S.archive && S.archive.pid === pid ? S.archive : null;
       const cached = Store.read('archive', pid);
       if (cached && cached.schema === ARCHIVE_SCHEMA && Array.isArray(cached.list) && cached.list.length) {
-        S.archive = hydrateArchive(cached.list, {
+        const hydrated = hydrateArchive(cached.list, {
           source: 'cache', complete: cached.complete !== false, threadLoaded: true, pid
         });
-        return S.archive;
+        // Keep per-id comments that were already fetched for placeholders;
+        // replacing S.archive with the cache used to drop them.
+        if (fallback && fallback.map) {
+          for (const [id, c] of fallback.map) if (!hydrated.map.has(id)) hydrated.map.set(id, c);
+        }
+        S.archive = hydrated;
+        fallback = hydrated;
+        if (!force && hydrated.complete !== false) return hydrated;
       }
 
       let list = null;
       let moreIds = [];
+      let moreUnknown = false;
       let source = '';
+      // URLs whose responses produced this archive. An incomplete result must
+      // not stay in Net.json's cache: the bounded scan retry would otherwise
+      // rebuild the same partial archive for archiveTTL (30 min) without ever
+      // asking the network again.
+      const attempted = [];
 
       try {
-        const j = await Net.json(`${CFG.arctic}/api/comments/tree?link_id=t3_${encodeURIComponent(pid)}&limit=${CFG.treeLimit}&start_breadth=9999&start_depth=9999&md2html=true`,
+        const treeUrl = `${CFG.arctic}/api/comments/tree?link_id=t3_${encodeURIComponent(pid)}&limit=${CFG.treeLimit}&start_breadth=9999&start_depth=9999&md2html=true`;
+        attempted.push(treeUrl);
+        const j = await Net.json(treeUrl,
           { retries: 2, timeout: CFG.treeTimeout, ttl: CFG.archiveTTL });
         const flat = flattenTree(j && j.data);
-        if (flat.list.length) { list = flat.list; moreIds = flat.moreIds; source = 'tree'; }
+        if (flat.list.length) {
+          list = flat.list;
+          moreIds = flat.moreIds;
+          moreUnknown = flat.moreUnknown;
+          source = 'tree';
+        }
       } catch (e) {
         log('tree failed', e && e.message);
       }
@@ -1559,7 +1627,9 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
           const pageCap = DEVICE.lite ? 6 : 15;
           for (let page = 0; page < pageCap; page++) {
             const beforeParam = before ? `&before=${before}` : '';
-            const j = await Net.json(`${CFG.arctic}/api/comments/search?link_id=t3_${encodeURIComponent(pid)}&limit=100&sort=desc&md2html=true${beforeParam}`,
+            const searchUrl = `${CFG.arctic}/api/comments/search?link_id=t3_${encodeURIComponent(pid)}&limit=100&sort=desc&md2html=true${beforeParam}`;
+            attempted.push(searchUrl);
+            const j = await Net.json(searchUrl,
               { retries: 2, timeout: 30000, ttl: CFG.archiveTTL });
             const arr = (j && j.data) || [];
             if (!arr.length) break;
@@ -1579,7 +1649,9 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
 
       if (!list) {
         try {
-          const j = await Net.json(`${CFG.pullpush}/reddit/search/comment/?link_id=t3_${encodeURIComponent(pid)}&size=100&sort=desc`,
+          const ppUrl = `${CFG.pullpush}/reddit/search/comment/?link_id=t3_${encodeURIComponent(pid)}&size=100&sort=desc`;
+          attempted.push(ppUrl);
+          const j = await Net.json(ppUrl,
             { retries: 1, ttl: CFG.archiveTTL });
           const arr = (j && j.data) || [];
           if (arr.length) { list = arr; source = 'pullpush'; }
@@ -1590,11 +1662,18 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
 
       if (!list) list = [];
 
+      let unresolvedMore = moreIds;
       if (moreIds.length) {
         try {
           const extra = await fetchCommentsByIds(moreIds.slice(0, 6000));
           const have = new Set(list.map((c) => normId(c.id || c.name)));
-          extra.forEach((c) => { if (!have.has(c.id)) list.push(c); });
+          extra.forEach((c) => {
+            if (!have.has(c.id)) {
+              have.add(c.id);
+              list.push(c);
+            }
+          });
+          unresolvedMore = moreIds.filter((id) => !have.has(id));
         } catch (e) {
           log('more-id resolve failed', e && e.message);
         }
@@ -1602,33 +1681,58 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
 
       if (gen !== S.gen || S.postId !== pid) return S.archive && S.archive.pid === pid ? S.archive : null;
 
+      // If every source failed, keep the cached/previous partial archive
+      // instead of replacing it with an empty one and dropping its comments.
+      if (!list.length && fallback) {
+        fallback.retryAt = Date.now() + CFG.scanRetry;
+        S.archive = fallback;
+        // A total failure must not be replayed from Net.json's cache either.
+        for (const u of attempted) Net.cache.delete(u);
+        return fallback;
+      }
+
       const fresh = hydrateArchive(list, {
         source: source || 'none',
-        complete: source === 'tree' && moreIds.length === 0,
+        complete: source === 'tree' && !moreUnknown && unresolvedMore.length === 0,
         at: Date.now(),
         threadLoaded: list.length > 0,
-        pid
+        pid,
+        retryAt: source === 'tree' && !moreUnknown && unresolvedMore.length === 0 ? 0 : Date.now() + CFG.scanRetry
       });
 
-      if (S.archive && S.archive.map && S.archive.pid === pid) {
-        for (const [id, c] of S.archive.map) if (!fresh.map.has(id)) fresh.map.set(id, c);
+      // Keep partial/empty responses out of the JSON cache so the scheduled
+      // retry reaches the network and can actually improve the archive.
+      if (!fresh.complete || !fresh.threadLoaded) {
+        for (const u of attempted) Net.cache.delete(u);
+      }
+
+      if (fallback && fallback.map) {
+        for (const [id, c] of fallback.map) if (!fresh.map.has(id)) fresh.map.set(id, c);
       }
       S.archive = fresh;
 
       if (list.length) {
         let approx = 0;
+        let truncated = false;
         const stored = [];
         for (const raw of list) {
           const s = slimComment(raw);
           if (!s) continue;
           approx += (s.body_html || s.body || '').length + (s.profile_img || '').length + 120;
-          if (approx > 1500000) break;
+          if (approx > 1500000) { truncated = true; break; }
           stored.push({
             id: s.id, parent_id: s.parent_id, author: s.author, body: s.body, body_html: s.body_html,
             created_utc: s.created_utc, permalink: s.permalink, score: s.score, profile_img: s.profile_img
           });
         }
-        Store.write('archive', pid, { list: stored, complete: fresh.complete, schema: ARCHIVE_SCHEMA });
+        // The in-memory archive is complete, but a truncated localStorage copy
+        // must not claim to be complete: on reload it would be served as the
+        // whole thread and every comment past the byte cap would stay missing.
+        Store.write('archive', pid, {
+          list: stored,
+          complete: fresh.complete && !truncated,
+          schema: ARCHIVE_SCHEMA
+        });
       }
       return S.archive;
     })();
@@ -1686,6 +1790,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
   function parseLiveJSON(j) {
     const ids = new Set();
     const deleted = new Set();
+    const moreIds = new Set();
     let incomplete = false;
     let moreCount = 0;
 
@@ -1693,8 +1798,11 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       if (!node) return;
       if (Array.isArray(node)) { node.forEach(walk); return; }
       if (node.kind === 'more') {
+        // These ids are comments the JSON limit did not include. They are not
+        // "live in the DOM", so adding them to ids made injectMissing filter
+        // deleted comments out as if they were already rendered.
         const kids = (node.data && node.data.children) || [];
-        kids.forEach((k) => { const n = normId(k); if (n) ids.add(n); });
+        kids.forEach((k) => { const n = normId(k); if (n) moreIds.add(n); });
         const count = Number(node.data && node.data.count || 0);
         moreCount += count;
         if (count > kids.length) incomplete = true;
@@ -1717,7 +1825,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     if (Array.isArray(j)) walk(j[1] && j[1].data && j[1].data.children);
     else if (j && j.data && j.data.children) walk(j.data.children);
 
-    return { ids, deleted, incomplete, moreCount, ok: true };
+    return { ids, deleted, moreIds, incomplete, moreCount, ok: true };
   }
 
   async function ensureLive() {
@@ -1736,10 +1844,16 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       catch (_e) { throw new Error('live JSON unavailable'); }
       if (!Array.isArray(j) || !j[1]) throw new Error('unexpected live JSON');
       const parsed = parseLiveJSON(j);
-      live = { ids: parsed.ids, deleted: parsed.deleted, incomplete: parsed.incomplete, moreCount: parsed.moreCount, ok: true, at: Date.now() };
+      live = {
+        ids: parsed.ids, deleted: parsed.deleted, moreIds: parsed.moreIds,
+        incomplete: parsed.incomplete, moreCount: parsed.moreCount, ok: true, at: Date.now()
+      };
     } catch (e) {
       log('live thread unavailable:', e && e.message);
-      live = { ids: new Set(), deleted: new Set(), incomplete: true, moreCount: 0, ok: false, at: Date.now() };
+      live = {
+        ids: new Set(), deleted: new Set(), moreIds: new Set(),
+        incomplete: true, moreCount: 0, ok: false, at: Date.now()
+      };
     }
 
     if (gen === S.gen && S.postId === pid) S.live = live;
@@ -1761,6 +1875,24 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     return out;
   }
 
+  // A thing with a placeholder body is a deleted/removed stub: Reddit still
+  // returns the id, but there is no visible content. probeExists must answer
+  // "no content" for these, otherwise it blocks the very restoration it is
+  // meant to guard.
+  function collectProbeStubs(node, out) {
+    if (!node) return out;
+    if (Array.isArray(node)) { node.forEach((n) => collectProbeStubs(n, out)); return out; }
+    if (typeof node !== 'object') return out;
+    if (node.id && node.body !== undefined) {
+      const id = normId(node.id);
+      if (id && isPlaceholderText(normWS(node.body))) out.add(id);
+    }
+    if (node.data) collectProbeStubs(node.data, out);
+    if (node.things) collectProbeStubs(node.things, out);
+    if (Array.isArray(node.children)) collectProbeStubs(node.children, out);
+    return out;
+  }
+
   async function probeExists(ids) {
     const now = Date.now();
     const res = new Map();
@@ -1776,6 +1908,16 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     let answeredAny = false;
     let failed = false;
 
+    const takeAnswer = (things, chunk) => {
+      const found = collectIdsDeep(things);
+      const stubs = collectProbeStubs(things);
+      chunk.forEach((id) => {
+        const exists = found.has(id) && !stubs.has(id);
+        res.set(id, exists);
+        S.probeCache.set(id, { exists, t: Date.now() });
+      });
+    };
+
     for (let i = 0; i < todo.length; i += 100) {
       const chunk = todo.slice(i, i + 100);
       let answered = false;
@@ -1788,12 +1930,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
           const errs = j && j.json && j.json.errors;
           const things = j && j.json && j.json.data && j.json.data.things;
           if ((!errs || !errs.length) && Array.isArray(things)) {
-            const found = collectIdsDeep(things);
-            chunk.forEach((id) => {
-              const exists = found.has(id);
-              res.set(id, exists);
-              S.probeCache.set(id, { exists, t: Date.now() });
-            });
+            takeAnswer(things, chunk);
             answered = true;
           }
         } catch (_e) { }
@@ -1804,14 +1941,11 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
           const qs = chunk.map((id) => encodeURIComponent('t1_' + id)).join(',');
           const text = await Net.request(`${location.origin}/api/info.json?id=${qs}&raw_json=1`, { retries: 0, timeout: 15000 });
           const j = JSON.parse(text);
-          const things = j && j.data;
+          // Reddit wraps /api/info results in a Listing: j.data.children.
+          // The old Array.isArray(j.data) check never matched.
+          const things = j && j.data && (Array.isArray(j.data) ? j.data : j.data.children);
           if (Array.isArray(things)) {
-            const found = collectIdsDeep(things);
-            chunk.forEach((id) => {
-              const exists = found.has(id);
-              res.set(id, exists);
-              S.probeCache.set(id, { exists, t: Date.now() });
-            });
+            takeAnswer(things, chunk);
             answered = true;
           }
         } catch (_e) {
@@ -1824,13 +1958,17 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     }
 
     if (!res.size) return null;
-    res.complete = answeredAny && !failed && res.size === todo.length;
+    const asked = [...new Set(ids.map(normId).filter(Boolean))];
+    res.complete = answeredAny && !failed && asked.every((id) => res.has(id));
     return res;
   }
 
   /* ─────────────────────────────── selectors ──────────────────────────── */
 
-  const SEL_OLD_COMMENT = '.thing.comment[id^="thing_t1_"], .comment.thing[id^="thing_t1_"]';
+  // A deleted comment on old Reddit loses id/data-fullname/data-type; it is
+  // still a .thing.comment, and data-permalink keeps the t1 id.  Selecting only
+  // [id^="thing_t1_"] skipped exactly the comments this script exists to fix.
+  const SEL_OLD_COMMENT = '.thing.comment, .comment.thing';
   const SEL_NEW_COMMENT = 'shreddit-comment, .Comment[data-testid="comment"]';
   const SEL_COMMENT_ANY = SEL_OLD_COMMENT + ', ' + SEL_NEW_COMMENT;
 
@@ -1849,6 +1987,17 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     if (full) {
       const m = full.match(/^t1_([a-z0-9]+)$/i);
       if (m) return m[1].toLowerCase();
+    }
+    // Old Reddit strips id/data-fullname from deleted comments.  The permalink
+    // is the only surviving id source: /r/<sub>/comments/<pid>/<slug>/<cid>/.
+    // Never do this for a post node (its last segment is the title slug).
+    if (el.classList && el.classList.contains('comment')) {
+      const permalink = el.getAttribute && el.getAttribute('data-permalink');
+      if (permalink) {
+        const pm = String(permalink).split(/[?#]/)[0]
+          .match(/\/comments\/[a-z0-9]+\/(?:[^/]+\/)?([a-z0-9]+)\/?$/i);
+        if (pm) return pm[1].toLowerCase();
+      }
     }
     const m = (el.id || '').match(/^(?:thing_t1_|t1_)?([a-z0-9]+)$/i);
     if (m && /^thing_t1_|^t1_/.test(el.id || '')) return m[1].toLowerCase();
@@ -2060,6 +2209,8 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       origText: origText != null ? origText : el.textContent,
       origHref: origHref != null ? origHref : (el.getAttribute('href') || ''),
       origClass: el.className || '',
+      origAuthorAttr: el.hasAttribute && el.hasAttribute('author') ? el.getAttribute('author') : null,
+      newAuthorAttr: null,
       newText,
       newHref
     });
@@ -2078,6 +2229,20 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       return 1;
     }
     if (isDeletedAuthor(textOf(el))) {
+      // Never replace a custom element (<shreddit-post-author>,
+      // <shreddit-comment-author>) with a plain anchor: Reddit's Lit
+      // component and its shadow styles disappear with it. Keep the element
+      // and update its light DOM plus the author attribute Reddit reads.
+      if (/^[a-z]+-[a-z-]+$/.test(String(el.tagName || '').toLowerCase())) {
+        rememberAuthor(el, id, display, '', '[deleted]', '');
+        const rec = S.splices.authors[S.splices.authors.length - 1];
+        if (rec && rec.el === el) rec.newAuthorAttr = author;
+        el.textContent = display;
+        if (el.hasAttribute('author')) el.setAttribute('author', author);
+        el.setAttribute('data-ru-author-name', author);
+        el.classList.add('ru-author-link');
+        return 1;
+      }
       // Replace the inert "[deleted]" span with a real, clickable username so
       // it looks and behaves like an untouched Reddit author link. All original
       // attributes (slot, dir, aria-*) are preserved: Reddit's own layout and
@@ -2114,6 +2279,11 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     if (root.tagName === 'SHREDDIT-POST') {
       const attrAuthor = root.getAttribute('author');
       if (isDeletedAuthor(attrAuthor)) {
+        S.splices.authors.push({
+          id: 'post', el: root, attr: 'author', origText: attrAuthor, origHref: '',
+          origClass: root.className || '', origAuthorAttr: attrAuthor, newAuthorAttr: author,
+          newText: author, newHref: ''
+        });
         root.setAttribute('author', author);
         if (!n) n++;
       }
@@ -2154,22 +2324,39 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
 
   /* ───────────────────────────── post state ──────────────────────────── */
 
-  function postNode() {
+  function postNode(strict) {
     const pid = currentPostId();
     const cands = [...document.querySelectorAll('shreddit-post, .thing.link:not(.comment), [data-testid="post-container"]')];
     if (pid) {
       const match = cands.find((el) => {
         const id = (el.id || '') + ' ' + (el.getAttribute('data-fullname') || '') + ' ' +
           (el.getAttribute('permalink') || '') + ' ' + (el.getAttribute('data-permalink') || '');
-        return id.indexOf(pid) !== -1;
+        // currentPostId() is lowercased; DOM ids/permalinks can be mixed case.
+        return id.toLowerCase().indexOf(pid) !== -1;
       });
       if (match) return match;
+      // Strict callers (a pass right after SPA navigation) must not write the
+      // new post's archive into the old post's still-mounted node.
+      if (strict) return null;
     }
     return cands[0] || document.querySelector('article[aria-label]') || null;
   }
 
+  const POST_TITLE_ATTRS = ['post-title', 'title'];
+
+  function postTitleAttrs(root) {
+    const out = [];
+    if (!root || !root.getAttribute) return out;
+    for (const name of POST_TITLE_ATTRS) {
+      const v = root.getAttribute(name);
+      if (v != null) out.push(name);
+    }
+    return out;
+  }
+
   function postTitleEls(root) {
     const list = [];
+    if (!root || !root.querySelector) return list;
     const push = (el) => { if (el && !list.includes(el)) list.push(el); };
     push(root.querySelector('[slot="title"]'));
     push(root.querySelector('a.title'));
@@ -2254,17 +2441,13 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       const a = root.getAttribute('author');
       if (a && isDeletedAuthor(a)) author = true;
     }
-
-    const title = postTitleEls(root).some((el) => isPlaceholderText(textOf(el)));
-
-    const host = postBodyHost(root);
-    let bodyDeleted = false;
-    if (host) {
-      const t = textOf(host);
-      bodyDeleted = isPlaceholderText(t) || (!t && !!host.closest('[data-ru-placeholder]'));
-    } else {
-      const notice = root.querySelector('shreddit-post-notice, faceplate-alert, [slot="post-notice"], .entry .error, .thing.link .entry > .usertext');
-      if (notice && isPlaceholderText(textOf(notice))) bodyDeleted = true;
+    // Old Reddit renders a deleted post author as a bare <span>[deleted]</span>
+    // (no .author class, no user link), so the selector list above finds
+    // nothing.  Without this the post is considered healthy and its archived
+    // author, body and gallery are never fetched.
+    if (!author && isOldRedditDoc()) {
+      const tagline = root.querySelector(':scope > .entry > .tagline, .entry > .tagline, .tagline');
+      if (tagline && /(?:^| )by +[[](?:deleted|removed)]/i.test(normWS(textOf(tagline)))) author = true;
     }
 
     const mediaMissing = !hasVisibleMedia(root);
@@ -2279,6 +2462,38 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       if (notice && /removed|deleted/i.test(textOf(notice))) removed = true;
     } catch (_e) { }
 
+    const host = postBodyHost(root);
+    let bodyDeleted = false;
+    if (host) {
+      const t = textOf(host);
+      bodyDeleted = isPlaceholderText(t) || (!t && !!host.closest('[data-ru-placeholder]'));
+    }
+    if (!bodyDeleted) {
+      // The body host can exist but be empty while the deleted notice lives in
+      // a sibling post-notice. Only the old else-branch checked the notice.
+      const notice = root.querySelector('shreddit-post-notice, faceplate-alert, [slot="post-notice"], .entry .error, .thing.link .entry > .usertext');
+      if (notice && isPlaceholderText(textOf(notice))) bodyDeleted = true;
+    }
+
+    // New Reddit also carries the title in the post-title attribute. A
+    // deleted title is often visible only through that attribute (the slotted
+    // h1 may be empty or render from the attribute), so checking just the
+    // slotted elements missed it.
+    const titleEls = postTitleEls(root);
+    const titleTexts = postTitleAttrs(root).map((a) => root.getAttribute(a) || '')
+      .concat(titleEls.map(textOf));
+    const titleHasText = titleTexts.some((t) => normWS(t) && !isPlaceholderText(t));
+    const titleHasPlaceholder = titleTexts.some((t) => isPlaceholderText(t));
+    // An empty title element is broken even when the attribute still holds the
+    // real title: Lit renders the slotted h1 once and does not react to our
+    // attribute write. Only act on it when the post also shows deletion
+    // evidence, so a healthy post with an empty unrelated h1 is untouched.
+    const titleEmptyEl = titleEls.some((el) => !normWS(textOf(el)));
+    const deletionEvidence = removed || bodyDeleted || author;
+    const title = titleHasPlaceholder ||
+      (titleEmptyEl && deletionEvidence) ||
+      (!titleHasText && deletionEvidence);
+
     return {
       root,
       any: author || title || bodyDeleted || removed || (mediaMissing && mediaShell),
@@ -2286,6 +2501,10 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       title,
       body: bodyDeleted,
       media: mediaMissing,
+      // Only build a media block when the post itself shows deletion evidence.
+      // "Media shell exists but no visible media yet" also matches a healthy
+      // post whose lazy media has not painted on the first passes; treating that
+      // as wanted produced a restored block next to Reddit's own media.
       mediaWanted: mediaMissing && (author || title || bodyDeleted || removed),
       removed
     };
@@ -2303,10 +2522,56 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     return d;
   }
 
+  // URLs that the current DOM already shows (or already holds from a restored
+  // block). Restored nodes may have zero geometry until layout runs, so
+  // requiring size made restorePost add a second copy of the same image on the
+  // very next pass. data-src/srcset are promoted too: native lazy images have
+  // no src attribute yet but do represent the same archived asset.
+  function renderedMediaURLs(root) {
+    const out = new Set();
+    if (!root || !root.querySelectorAll) return out;
+    const add = (v) => {
+      const k = normalizeMediaURL(v || '');
+      if (k) out.add(k);
+    };
+    root.querySelectorAll('img, video, source').forEach((el) => {
+      const restored = !!el.closest('[data-ru-restored], .ru-inj');
+      const lazy = el.hasAttribute('data-src') || el.hasAttribute('data-original-src') ||
+        el.hasAttribute('srcset') || el.hasAttribute('data-srcset');
+      const src = el.getAttribute('src') || el.getAttribute('data-src') || el.getAttribute('data-original-src') || '';
+      const ss0 = el.getAttribute('srcset') || el.getAttribute('data-srcset') || '';
+      if (!src && !ss0) return;
+      // A lazy native image with a data-src is a real asset even before layout
+      // gives it a size; geometry-filtering it made the media block re-add it.
+      if (!restored && !lazy) {
+        const r = el.getBoundingClientRect();
+        if (!r.width || !r.height) return;
+      }
+      // src can be a tiny inline placeholder while the real asset waits in
+      // data-src; add both so the media block recognizes either.
+      add(el.getAttribute('data-src'));
+      add(el.getAttribute('data-original-src'));
+      add(src);
+      const ss = el.getAttribute('srcset') || el.getAttribute('data-srcset') || '';
+      if (ss) {
+        ss.split(',').forEach((part) => {
+          const u = String(part || '').trim().split(/\s+/)[0];
+          if (u) add(u);
+        });
+      }
+      const poster = el.getAttribute('poster');
+      if (poster) add(poster);
+    });
+    return out;
+  }
+
   function restorePost(p, state) {
     const root = state && state.root ? state.root : postNode();
     const stats = { postText: 0, postMedia: 0, authors: 0 };
     if (!root || !p) return stats;
+    // Original view is a promise to show Reddit's own DOM. Any scheduled pass
+    // used to re-swap title/author text while the pill still said "original".
+    if (document.documentElement.classList.contains('ru-orig')) return stats;
     const old = isOldRedditDoc();
 
     if (state.author) {
@@ -2315,15 +2580,33 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     }
 
     if (state.title && p.title && !isPlaceholderText(p.title)) {
+      let titled = false;
+      // Restore the attribute Reddit's title element actually renders from.
+      for (const attr of postTitleAttrs(root)) {
+        const cur = root.getAttribute(attr) || '';
+        if (!isPlaceholderText(cur) && normWS(cur)) continue;
+        S.splices.titles.push({ id: 'post:' + attr, el: root, attr, orig: cur, next: p.title });
+        root.setAttribute(attr, p.title);
+        titled = true;
+      }
+      // Only the first matching element is the visible title. The old loop
+      // rewrote every match, which duplicated titles when Reddit rendered an
+      // h1 and a slotted title simultaneously.
       for (const el of postTitleEls(root)) {
-        if (!isPlaceholderText(textOf(el))) continue;
+        const cur = textOf(el);
+        // An empty title element is exactly as broken as a "[removed]" one:
+        // the attribute may be filled in but Lit does not re-render light DOM.
+        if (!isPlaceholderText(cur) && normWS(cur)) continue;
+        if (el.hasAttribute('data-ru-title-swapped')) continue;
         el.setAttribute('data-ru-title-swapped', '1');
         S.splices.titles.push({ id: 'post', el, orig: el.textContent, next: p.title });
         el.textContent = p.title;
         el.setAttribute('data-ru-title-restored', '1');
         el.setAttribute('data-ru-kind', 'title');
-        stats.postText++;
+        titled = true;
+        break;
       }
+      if (titled) stats.postText++;
     }
 
     const bodyHTML = bodyHTMLFrom(p, 'selftext');
@@ -2353,15 +2636,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     }
 
     if (state.mediaWanted && !hasVisibleMedia(root) && !root.querySelector('[data-ru-kind="media"]')) {
-      const existing = new Set();
-      // Only media that is actually rendered counts as "already on the page".
-      // Anchors and hidden placeholders must not suppress a real restoration.
-      root.querySelectorAll('img[src], video[src], source[src]').forEach((el) => {
-        const r = el.getBoundingClientRect();
-        if (!r.width || !r.height) return;
-        const v = el.getAttribute('src');
-        if (v) existing.add(normalizeMediaURL(v));
-      });
+      const existing = renderedMediaURLs(root);
       const mh = mediaHTML(p, existing);
       if (mh) {
         const block = makeBlock('media', mh, old ? '' : 'text-body');
@@ -2557,10 +2832,17 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
 
     if (old) {
       const entry = oldEntry(el) || el;
-      const host = entry.querySelector(':scope > .usertext-body');
+      // Deleted old-Reddit comments wrap the placeholder in
+      // <div class="usertext grayed"><div class="usertext-body">; a direct
+      // child query misses it, leaving the native "[removed]" text visible
+      // above the restored body.  commentBodyHost() knows both shapes.
+      const host = commentBodyHost(el) || entry.querySelector(':scope > .usertext-body');
       if (host) {
         host.setAttribute('data-ru-placeholder', '1');
-        host.insertAdjacentElement('afterend', block);
+        // Put the restored body after the whole form, not inside .grayed:
+        // that class dims every descendant on old Reddit.
+        const anchor = host.closest('.usertext') || host;
+        anchor.insertAdjacentElement('afterend', block);
       } else {
         const tagline = entry.querySelector(':scope > .tagline');
         if (tagline) tagline.insertAdjacentElement('afterend', block);
@@ -2594,6 +2876,14 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       const a = commentAuthorEl(el);
       if (a) authors += applyAuthor(a, c.author, id);
       if (el.getAttribute && isDeletedAuthor(el.getAttribute('author'))) {
+        // Record the attribute too: Reddit reads `author` on shreddit-comment
+        // for menu/link behaviour, and without a splice the original view kept
+        // showing the restored name even though the visible text reverted.
+        S.splices.authors.push({
+          id, el, attr: 'author', origText: el.getAttribute('author'), origHref: '',
+          origClass: el.className || '', origAuthorAttr: el.getAttribute('author'),
+          newAuthorAttr: c.author, newText: c.author, newHref: ''
+        });
         el.setAttribute('author', c.author);
         if (!a) authors++;
       }
@@ -2610,7 +2900,9 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       bodies += insertCommentBody(el, c, id, isOldNode(el));
     }
 
-    if (authors) S.stats.authors += authors;
+    // Do not add to S.stats here: restorePlaceholders() returns these counts
+    // and pass() accumulates them into commentAuthors. The old direct write
+    // counted every restored comment author twice in the status pill.
     return { authors, bodies };
   }
 
@@ -2787,13 +3079,187 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     return slot;
   }
 
-  const TRAILING_SELECTOR = '.morechildren, .more-replies, .more-comments-partial, .more-comments-link, .fold-more, [data-more-replies-link], shreddit-comment[data-more], [data-ru-more], button.more-comments, .comment-more, [slot="more-comments"], shreddit-comment-more-comments';
+  const TRAILING_SELECTOR = '.morechildren, .more-replies, .more-comments-partial, .more-comments-link, .fold-more, [data-more-replies-link], shreddit-comment[data-more], button.more-comments, .comment-more, [slot="more-comments"], shreddit-comment-more-comments';
+  // Only rows that load *more replies inline*.  "Continue this thread" is a
+  // navigation to a different page and must never be hidden.
+  const MORE_REPLIES_SELECTOR = 'shreddit-comment-more-comments, shreddit-comment[data-more], .morechildren, .more-replies, .more-comments-partial, .more-comments-link, [data-more-replies-link], button.more-comments, [slot="more-comments"]';
+  const TREE_SELECTOR = 'shreddit-comment-tree, #comment-tree, [data-testid="comment-tree"]';
+
+  // New Reddit renders the inline loader as
+  // <faceplate-partial><div><button>N more replies</button></div></faceplate-partial>
+  // inside #comment-children; there is no shreddit-comment-more-comments
+  // element at all.  Query both shapes, then decide by text so an unrelated
+  // partial (avatar, media) is not mistaken for a row.
+  const MORE_ROW_QUERY = MORE_REPLIES_SELECTOR + ', faceplate-partial';
+
+  function isInlineMoreRow(node) {
+    if (!isEl(node)) return false;
+    if (isContinueThreadLink(node)) return false;
+    if (node.matches && node.matches(MORE_REPLIES_SELECTOR)) return true;
+    if (node.tagName === 'FACEPLATE-PARTIAL' || node.tagName === 'BUTTON') {
+      const t = textOf(node);
+      if (/continue this thread/i.test(t)) return false;
+      return /more repl|more comment|load more/i.test(t);
+    }
+    return false;
+  }
 
   function isTrailingAffordance(node) {
     if (!isEl(node)) return false;
     if (node.matches && node.matches(TRAILING_SELECTOR)) return true;
     if (node.tagName === 'FACEPLATE-PARTIAL' && /more repl|more comment/i.test(node.textContent || '')) return true;
     return (node.tagName === 'BUTTON' || node.tagName === 'A') && /more repl|view more|load more|continue this thread|more comment/i.test(node.textContent || '');
+  }
+
+  // A genuine "continue this thread" link navigates to a separate page.  Text
+  // alone is not enough: an inline loader can read "Continue this thread ·
+  // 2 more replies" and would then be skipped, reopening the duplicate hole.
+  function isContinueThreadLink(node) {
+    if (!isEl(node) || node.tagName !== 'A' || !node.hasAttribute('href')) return false;
+    if (node.hasAttribute('data-more') || node.hasAttribute('data-more-replies-link')) return false;
+    if (node.matches && node.matches('.more-comments-partial, shreddit-comment-more-comments, [slot="more-comments"], button.more-comments')) return false;
+    return /continue this thread/i.test(textOf(node));
+  }
+
+  // The reply container a row or comment belongs to.
+  function isReplyContainer(node) {
+    if (!isEl(node)) return false;
+    if (node.id === 'comment-children') return true;
+    if (node.getAttribute && node.getAttribute('slot') === 'children') return true;
+    return !!(node.classList && node.classList.contains('ru-inj-replies'));
+  }
+
+  // A wrapper element (for example Reddit's actions row) that holds this
+  // container's own "more replies" row rather than a nested comment's row.
+  // A row wrapped one level deeper (for example in Reddit's actions element)
+  // still belongs to this container.  Only a non-comment wrapper can hold its
+  // parent's row, so comments are skipped: scanning a whole comment subtree
+  // for a row on every pass would cost O(n²) on a large thread.
+  function mayOwnMoreRow(node) {
+    if (!isEl(node)) return false;
+    if (node.tagName === 'SHREDDIT-COMMENT') return false;
+    if (node.matches && node.matches('.thing.comment')) return false;
+    if (node.hasAttribute && (node.hasAttribute('data-ru-injected') || node.hasAttribute('data-ru-comment'))) return false;
+    return true;
+  }
+
+  function ownsMoreRow(node, container) {
+    if (!isEl(node) || node === container || !node.querySelectorAll) return false;
+    let rows = [];
+    try { rows = [...node.querySelectorAll(MORE_ROW_QUERY)]; } catch (_e) { return false; }
+    for (const row of rows) {
+      if (!isInlineMoreRow(row)) continue;
+      let el = row.parentElement;
+      let own = null;
+      let guard = 0;
+      while (el && el !== container && guard++ < 40) {
+        if (isReplyContainer(el)) { own = el; break; }
+        el = el.parentElement;
+      }
+      if (!own) return true;
+    }
+    return false;
+  }
+
+  // The reply container a "more replies" row loads into.
+  function rowReplyContainer(row) {
+    let el = row && row.parentElement;
+    let guard = 0;
+    while (el && guard++ < 64) {
+      if (isReplyContainer(el)) return el;
+      el = el.parentElement;
+    }
+    return null;
+  }
+
+  // The comment element a row or a reply container belongs to.  A row inside
+  // the comment (for example Reddit's actions element) belongs to that comment
+  // even when it is not inside the comment's reply container.
+  function owningComment(node) {
+    let el = node;
+    let guard = 0;
+    while (el && guard++ < 64) {
+      if (!isEl(el)) return null;
+      if (el.matches && (el.matches('shreddit-comment') || el.matches('.thing.comment'))) return el;
+      if (el.hasAttribute && (el.hasAttribute('data-ru-injected') || el.hasAttribute('data-ru-comment'))) return el;
+      if (el === document.body) return null;
+      el = el.parentElement;
+    }
+    return null;
+  }
+
+  // Precompute the comment each real (non-navigation) more row belongs to.
+  // Attributing a row to its comment rather than to every DOM ancestor avoids
+  // two failures: a row whose text mentions "continue this thread" is skipped,
+  // and a wrapper shared by sibling comments cannot make every branch wait.
+  function collectMoreBranch() {
+    const ctx = { owners: new Set(), topLevel: false, tree: document.querySelector(TREE_SELECTOR) };
+    if (isOldRedditDoc()) return ctx;
+    let rows = [];
+    try { rows = [...document.querySelectorAll(MORE_ROW_QUERY)]; } catch (_e) { return ctx; }
+    for (const row of rows) {
+      if (!row || !row.isConnected) continue;
+      if (!isInlineMoreRow(row)) continue;
+      const owner = owningComment(row);
+      if (owner) ctx.owners.add(owner);
+      else ctx.topLevel = true;
+    }
+    return ctx;
+  }
+
+  // A "more replies" row under a parent hides that parent's whole branch, not
+  // only its direct children: a missing reply under a loaded child (c2 > c4)
+  // is still behind the row rendered under c1.  Walk up through the comment
+  // ancestors so a partial archive waits for the expansion that will load it.
+  function hasMoreRowInBranch(container, includeTopLevel, ctx) {
+    const c = ctx || collectMoreBranch();
+    let el = container;
+    let guard = 0;
+    while (el && guard++ < 48) {
+      if (c.owners.has(el)) return true;
+      if (el === c.tree || (el.matches && el.matches(TREE_SELECTOR)) || el === document.body) {
+        // A row at the listing root belongs to the listing, not to this
+        // reply's branch.  Only a top-level candidate has to wait for it.
+        return !!includeTopLevel && c.topLevel;
+      }
+      el = el.parentElement;
+    }
+    return false;
+  }
+
+  // After a click Reddit removes the row and renders the branch in separate
+  // mutations.  Keep injection closed for that window so an archived comment
+  // cannot appear as a ghost just before Reddit inserts the real one.  A quiet
+  // period after the last mutation extends the window, up to a hard cap.
+  function branchLoading(container) {
+    if (!S.moreLoading.size) return false;
+    const now = Date.now();
+    let el = container;
+    let guard = 0;
+    while (el && guard++ < 40) {
+      const st = S.moreLoading.get(el);
+      if (st) {
+        if (st.exp > now) return true;
+        S.moreLoading.delete(el);
+      }
+      el = el.parentElement;
+    }
+    return false;
+  }
+
+  function touchMoreLoading(node) {
+    if (!S.moreLoading.size || !isEl(node)) return;
+    const now = Date.now();
+    let el = node;
+    let guard = 0;
+    while (el && guard++ < 48) {
+      const st = S.moreLoading.get(el);
+      if (st) {
+        st.exp = Math.min(st.until, Math.max(st.exp, now + 500));
+        return;
+      }
+      el = el.parentElement;
+    }
   }
 
   function gridColumnForContainer(container) {
@@ -2876,12 +3342,21 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
   // approach forced a layout of the entire 50k-node thread and added ~2.4 s of
   // long tasks).
 
+  function isDirectReplyChild(kid) {
+    if (!isEl(kid)) return false;
+    if (kid.hasAttribute && kid.hasAttribute('data-ru-injected')) return true;
+    if (kid.tagName !== 'SHREDDIT-COMMENT') return false;
+    // "More replies" affordances are shreddit-comment elements too. Treating
+    // one as the last real reply shortened threadlines to the loader and left
+    // the mask on the real last ghost.
+    return !isTrailingAffordance(kid);
+  }
+
   function directReplyChildren(container) {
     const out = [];
     if (!container) return out;
     for (const kid of container.children) {
-      if (kid.hasAttribute && kid.hasAttribute('data-ru-injected')) { out.push(kid); continue; }
-      if (kid.tagName === 'SHREDDIT-COMMENT') { out.push(kid); continue; }
+      if (isDirectReplyChild(kid)) out.push(kid);
     }
     return out;
   }
@@ -2922,23 +3397,35 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     let last = null;
     if (!container) return null;
     for (const kid of container.children) {
-      if (kid.hasAttribute && kid.hasAttribute('data-ru-injected')) last = kid;
-      else if (kid.tagName === 'SHREDDIT-COMMENT') last = kid;
+      // A "more replies" row owns an elbow like any other child.  Stopping the
+      // parent line at the last real reply left the row's elbow detached.  A
+      // row wrapped in an actions element is represented by that wrapper.
+      if (isDirectReplyChild(kid) || (isEl(kid) && isTrailingAffordance(kid)) ||
+        (mayOwnMoreRow(kid) && ownsMoreRow(kid, container))) last = kid;
     }
     return last;
+  }
+
+  // A parent's own line/strip is inside its <details>; a nested reply owns its
+  // own copy. The old unscoped fallback could grab the descendant's node and
+  // write the parent's measured bottom onto it, visibly breaking threadlines.
+  function ownedDescendant(owner, selector) {
+    if (!owner || !owner.querySelectorAll) return null;
+    for (const el of owner.querySelectorAll(selector)) {
+      if (el.closest && el.closest('shreddit-comment') === owner) return el;
+    }
+    return null;
   }
 
   function stripLineOf(owner) {
     if (!owner || !owner.querySelector) return null;
     if (owner.classList.contains('ru-inj')) return owner.querySelector(':scope > .ru-inj-line');
-    return owner.querySelector(':scope > details .ssr-thread-line') ||
-      owner.querySelector('.ssr-thread-line');
+    return ownedDescendant(owner, '.ssr-thread-line');
   }
 
   function stripElementOf(owner) {
     if (!owner || !owner.querySelector || owner.classList.contains('ru-inj')) return null;
-    return owner.querySelector(':scope > details > summary .threadline-strip') ||
-      owner.querySelector('.threadline-strip');
+    return ownedDescendant(owner, '.threadline-strip');
   }
 
   function observeStripTarget(el, container) {
@@ -3178,11 +3665,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
           queueStripEnd(parent, true);
         }
       }
-      const own = comment.classList.contains('ru-inj')
-        ? comment.querySelector(':scope > .ru-inj-replies')
-        : (comment.querySelector(':scope > details > .comment-main-grid > #comment-children') ||
-          comment.querySelector(':scope > .rr-grid > #comment-children') ||
-          comment.querySelector(':scope #comment-children'));
+      const own = replyContainerOf(comment);
       if (own && !seen.has(own)) {
         seen.add(own);
         queueStripEnd(own, true);
@@ -3203,9 +3686,10 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     if (comment.classList && comment.classList.contains('ru-inj')) {
       return comment.querySelector(':scope > .ru-inj-replies');
     }
-    return comment.querySelector(':scope > details > .comment-main-grid > #comment-children') ||
-      comment.querySelector(':scope > .rr-grid > #comment-children') ||
-      comment.querySelector(':scope #comment-children');
+    // scopedQuery rejects a nested reply's container, which the previous
+    // unscoped fallback accepted.
+    const found = scopedQuery(comment, '#comment-children, [slot="children"]');
+    return found.length ? found[0] : null;
   }
 
   /* Some embedded browsers never run the rendering lifecycle for a tab that
@@ -3262,24 +3746,35 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
 
   function markLastThreadChild(container, force) {
     if (!container || !container.children || isOldRedditDoc()) return;
-    let last = null;
+    let visualLast = null;
     for (const kid of container.children) {
-      if (kid.hasAttribute && kid.hasAttribute('data-ru-injected')) last = kid;
-      else if (kid.tagName === 'SHREDDIT-COMMENT') last = kid;
+      if (!isEl(kid)) continue;
+      // A native "more replies" row draws an elbow of its own and is visually
+      // the last child.  Marking the last *comment* as the line end masked the
+      // parent gutter above the row, detaching the row's connector.  The line
+      // must end at whatever child really comes last, including a row wrapped
+      // inside an actions element.
+      if (isDirectReplyChild(kid) || isTrailingAffordance(kid) ||
+        (mayOwnMoreRow(kid) && ownsMoreRow(kid, container))) visualLast = kid;
     }
     for (const kid of container.children) {
       if (!kid.classList) continue;
-      const isLast = kid === last;
+      if (isTrailingAffordance(kid)) {
+        kid.classList.remove('ru-strip-ended', 'ru-branch-mask', 'ru-branch-off');
+        kid.classList.toggle('ru-last-thread-child', kid === visualLast);
+        continue;
+      }
+      const isLast = kid === visualLast;
       kid.classList.toggle('ru-last-thread-child', isLast);
       if (!isLast) kid.classList.remove('ru-strip-ended');
       if (kid.tagName !== 'SHREDDIT-COMMENT') {
         kid.classList.remove('ru-branch-mask');
         continue;
       }
-      // Only the last direct reply hides the parent line.  A native comment
+      // Only the visual last child hides the parent line.  A native comment
       // that used to be last keeps a full-height opaque .branchline until a
-      // restored reply is appended after it; turn that stale strip off so the
-      // line stays visible beside the earlier replies.
+      // restored reply or a "more replies" row follows it; turn that stale
+      // strip off so the line stays visible beside the earlier replies.
       const branch = nativeBranchlineOf(kid);
       if (branch) {
         branch.classList.toggle('ru-branch-off', !isLast);
@@ -3288,7 +3783,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
         kid.classList.toggle('ru-branch-mask', isLast);
       }
     }
-    if (last) queueStripEnd(container, force, last);
+    if (visualLast) queueStripEnd(container, force, visualLast);
     else resetStripEnd(container);
   }
 
@@ -3310,19 +3805,57 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       return;
     }
     owner.classList.add('ru-has-restored-kids');
-    const line = owner.querySelector('.ssr-thread-line');
+    const line = stripLineOf(owner);
     if (!line) return;
     if (line.classList.contains('hidden')) S.lineWasHidden.add(owner);
     line.classList.remove('hidden');
     line.classList.add('ru-line-shown');
   }
 
+  // A native "more replies"/"continue this thread" row draws an elbow, but
+  // Reddit hides a parent's threadline when it has no rendered comment child.
+  // Reveal the line and end it at the row so the connector stays attached.
+  function syncMoreRowThreads() {
+    if (isOldRedditDoc()) return;
+    // Original view must look exactly like Reddit: never force a line there.
+    if (document.documentElement.classList.contains('ru-orig')) return;
+    let rows = [];
+    try { rows = [...document.querySelectorAll(MORE_ROW_QUERY)]; } catch (_e) { return; }
+    const seen = new Set();
+    for (const row of rows) {
+      if (!row || !row.isConnected) continue;
+      // "Continue this thread" navigates away and Reddit keeps its own line;
+      // only an inline loader row needs its parent line revealed.
+      if (!isInlineMoreRow(row)) continue;
+      const container = rowReplyContainer(row);
+      if (!container || seen.has(container)) continue;
+      // A row at the tree root has no parent comment line to connect to.
+      if (!stripOwnerOf(container)) continue;
+      seen.add(container);
+      markThreadParent(container);
+      markLastThreadChild(container, false);
+    }
+  }
+
   function syncLastThreadChildren() {
     if (!S.lineParents.size || isOldRedditDoc()) return;
     const seen = new Set();
     for (const [owner, container] of [...S.lineParents]) {
-      if (!owner || !owner.isConnected || !container || !container.isConnected) continue;
-      if (!directReplyChildren(container).length) {
+      if (!owner || !owner.isConnected || !container || !container.isConnected) {
+        // A re-rendered comment gets a new element; the stale entry would
+        // otherwise keep a detached subtree alive for the rest of the session.
+        S.lineParents.delete(owner);
+        continue;
+      }
+      let hasVisualChild = false;
+      for (const kid of container.children) {
+        if (isDirectReplyChild(kid) || (isEl(kid) && isTrailingAffordance(kid)) ||
+          (mayOwnMoreRow(kid) && ownsMoreRow(kid, container))) {
+          hasVisualChild = true;
+          break;
+        }
+      }
+      if (!hasVisualChild) {
         if (owner.classList.contains('ru-inj')) owner.classList.remove('ru-has-kids');
         else clearNativeThreadLine(owner);
         continue;
@@ -3334,7 +3867,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
         // original hidden state while our restored replies remain.  Re-assert
         // the shown state without forcing a layout read.
         owner.classList.add('ru-has-restored-kids');
-        const line = owner.querySelector('.ssr-thread-line');
+        const line = stripLineOf(owner);
         if (line && line.classList.contains('hidden')) {
           S.lineWasHidden.add(owner);
           line.classList.remove('hidden');
@@ -3359,7 +3892,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       }
       resetStripEnd(container);
     }
-    const line = owner.querySelector('.ssr-thread-line');
+    const line = stripLineOf(owner);
     if (line) {
       line.classList.remove('ru-line-shown');
       if (S.lineWasHidden.has(owner)) line.classList.add('hidden');
@@ -3455,22 +3988,20 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       ? `<a class="ru-author-link" href="/user/${encodeURIComponent(author)}/" target="_self">${esc(author)}</a>`
       : `<span class="ru-author">${TXT.unknown}</span>`;
     const permalink = commentPermalink(c, id);
-    const link = esc(permalink);
     const time = ghostTimeHTML(c, permalink);
     const score = ghostScoreHTML(c);
     const badge = `<span class="ru-inj-badge" title="${TXT.restored}">↺</span>`;
-    const idLink = `<a class="ru-inj-id" href="${link}" target="_blank" rel="noopener noreferrer">t1_${esc(id)}</a>`;
 
     if (old) {
       const toggle = `<button type="button" class="ru-inj-toggle" aria-label="collapse" aria-expanded="true">[–]</button>`;
       const oldAuthor = author
         ? `<a class="author ru-author-link" href="/user/${encodeURIComponent(author)}/" target="_self">${esc(author)}</a>`
         : `<span class="ru-author">${TXT.unknown}</span>`;
-      const parts = [toggle + ' ' + oldAuthor, ghostOldScoreHTML(c), ghostOldTimeHTML(c), badge, idLink].filter(Boolean);
+      const parts = [toggle + ' ' + oldAuthor, ghostOldScoreHTML(c), ghostOldTimeHTML(c), badge].filter(Boolean);
       return `<p class="tagline">${parts.join(' ')}</p>` +
         `<div class="ru-inj-inner"><div class="ru-inj-body"><div class="md">${body}</div></div></div>`;
     }
-    return `<div class="ru-inj-head">${authorHTML}${time}${score}${badge}${idLink}</div>` +
+    return `<div class="ru-inj-head">${authorHTML}${time}${score}${badge}</div>` +
       ghostAvatarHTML(c) +
       `<div class="ru-inj-body"><div class="md">${body}</div></div><div class="ru-inj-replies"></div>`;
   }
@@ -3534,7 +4065,11 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
   function isCollapsedComment(el) {
     if (!el || !isEl(el)) return false;
     if (el.tagName === 'SHREDDIT-COMMENT') {
-      if (el.hasAttribute('collapsed') || el.getAttribute('collapsed') === 'true' || el.collapsed === true) return true;
+      // Attribute values matter: Lit serializes boolean props as
+      // collapsed="false" in some Reddit builds. hasAttribute() alone made an
+      // expanded comment look collapsed and hid every restored reply under it.
+      const cv = el.getAttribute('collapsed');
+      if (cv === '' || cv === 'true' || cv === '1' || el.collapsed === true) return true;
       const d = el.querySelector(':scope > details');
       if (d && !d.open) return true;
     }
@@ -3846,6 +4381,8 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
   async function injectMissing(pid) {
     const dbg = { candidates: 0, injectable: 0, injected: 0, reason: '' };
     S.injectDebug = dbg;
+    const gen = S.gen;
+    const stale = () => gen !== S.gen || S.postId !== pid || currentPostId() !== pid;
 
     const arch = S.archive;
     if (!arch || !arch.map || !arch.map.size) { dbg.reason = 'no archive'; return 0; }
@@ -3863,7 +4400,11 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     for (const c of arch.map.values()) {
       if (!c.id || !c.body || isPlaceholderText(normWS(c.body))) continue;
       if (known.has(c.id) || S.injectAttempted.has(c.id) || S.gaveUp.has(c.id)) continue;
-      const wait = S.verifyPending.get(c.id);
+      // Orphaned comments wait for a missing parent before being retried.
+      const orphanWait = S.pendingParent.get(c.id);
+      if (orphanWait && orphanWait > now) continue;
+      if (orphanWait) S.pendingParent.delete(c.id);
+      const wait = S.verifyPending.get(c.id) || S.attempts.get(c.id);
       if (wait && wait > now) continue;
       candidates.push(c);
     }
@@ -3871,6 +4412,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     if (!candidates.length) { dbg.reason = 'nothing missing'; return 0; }
 
     const live = await ensureLive();
+    if (stale()) return 0;
     let pool = candidates;
     if (live && live.ok) {
       dbg.liveOk = true;
@@ -3886,14 +4428,48 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       dbg.verified = 'live';
     } else {
       const probe = await probeExists(pool.map((c) => c.id));
+      if (stale()) return 0;
       if (probe && probe.size) {
-        // only a confirmed "exists" blocks; unanswered ids are restored anyway
+        // Only a confirmed live node is skipped.  An undefined answer (the
+        // captcha-walled probe often answers nothing) must not block a comment
+        // that is only hidden behind "show more replies": the row stays native
+        // and the row/loading gate below keeps it closed until it expands.
         injectable = pool.filter((c) => probe.get(c.id) !== true);
         dbg.verified = 'probe';
       } else {
         // Reddit's info/morechildren endpoints are captcha-walled for anonymous
         // users. Never let that stop restoration: inject optimistically and let
-        // reconcileInjected() remove a ghost when the real node shows up.
+        // reconcileInjected() remove a ghost when the real node shows up. The
+        // exception is the unverified "more" set above.
+        //
+        // But when nothing at all says content is missing (declared count equals
+        // the rendered count and there is no "more" affordance), optimistic
+        // injection of the whole archive was a duplicate storm: every live
+        // comment became a ghost until Reddit re-rendered it. Require a gap.
+        let gap = 1;
+        try { gap = hiddenHint(); } catch (_e) { gap = 1; }
+        if (gap < 1 && isOldRedditDoc()) {
+          // Deleted comments now count as rendered (they are restored in
+          // place), so declared == rendered can hide comments Reddit dropped
+          // entirely.  The archive's real bodies are the better gap signal.
+          let withBody = 0;
+          try {
+            for (const c of arch.map.values()) {
+              if (c.body && !isPlaceholderText(normWS(c.body))) withBody++;
+            }
+          } catch (_e) { }
+          if (withBody > S.index.size) gap = 1;
+        }
+        if (gap < 1) {
+          dbg.verified = 'optimistic';
+          dbg.reason = 'no visible gap';
+          return 0;
+        }
+        // Do not drop live.moreIds here.  Those are comments hidden behind
+        // "show more replies"; the per-target row check below refuses to
+        // inject them until that row is expanded, so keeping them in the
+        // candidate list is safe and lets a later pass fill any that are
+        // still missing once Reddit has rendered the branch.
         dbg.verified = 'optimistic';
       }
     }
@@ -3916,6 +4492,16 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     });
 
     const old = isOldRedditDoc();
+    const moreCtx = old ? null : collectMoreBranch();
+    // Drop loading windows that expired or whose container Reddit replaced:
+    // they can never match a live element again, and a long session should not
+    // accumulate one entry per click.
+    if (S.moreLoading.size) {
+      const now = Date.now();
+      for (const [el, st] of S.moreLoading) {
+        if (!el.isConnected || st.until <= now) S.moreLoading.delete(el);
+      }
+    }
     const cap = Math.min(CFG.maxInject * (1 + S.injectedWaves), CFG.waveCap);
     const gridColCache = new Map();
     const gridColumnFor = (target) => {
@@ -3961,6 +4547,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
           if (S.index.has(id)) {
             S.injected.delete(id);
             S.injectAttempted.delete(id);
+            injected = Math.max(0, injected - 1);
             continue;
           }
           keep.push(n);
@@ -3973,6 +4560,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
             const id = n.getAttribute('data-ru-injected');
             S.injected.delete(id);
             S.injectAttempted.delete(id);
+            injected = Math.max(0, injected - 1);
           }
         }
       }
@@ -3981,8 +4569,20 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     };
 
     const chunkSize = DEVICE.lite ? 12 : 24;
+    const dropPending = () => {
+      for (const nodes of pending.values()) {
+        for (const n of nodes) {
+          const id = n.getAttribute('data-ru-injected');
+          S.injected.delete(id);
+          S.injectAttempted.delete(id);
+        }
+      }
+      pending = new Map();
+      pendingCount = 0;
+    };
 
     for (const c of injectable) {
+      if (stale()) { dropPending(); return injected; }
       if (injected >= cap) { capped++; continue; }
       const id = c.id;
       if (S.injected.has(id) || S.index.has(id)) continue;
@@ -3995,8 +4595,23 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       if (parentId && parentId !== pid) {
         parentEl = S.injected.get(parentId) || S.index.get(parentId) || null;
         if (!parentEl) {
-          if (!arch.map.has(parentId)) S.gaveUp.add(id);
-          else S.pendingParent.set(id, Date.now() + CFG.orphanRetry);
+          // A partial archive can omit the direct parent while keeping a
+          // grandparent. Attach to the nearest available archived ancestor
+          // instead of giving this comment up forever.
+          let probe = arch.map.get(parentId);
+          let hop = 0;
+          while (probe && hop++ < 64) {
+            const pp = normId(probe.parent_id);
+            if (!pp || pp === pid) break;
+            const hit = S.injected.get(pp) || S.index.get(pp);
+            if (hit) { parentEl = hit; break; }
+            probe = arch.map.get(pp);
+          }
+        }
+        if (!parentEl) {
+          // Keep it retryable; the parent may only arrive via a later by-id
+          // fetch or native "load more". Permanent gaveUp here lost replies.
+          S.pendingParent.set(id, Date.now() + CFG.orphanRetry);
           orphan++;
           continue;
         }
@@ -4006,6 +4621,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       // the depth-cap ancestor so the chain stops indenting instead of
       // collapsing to 0 px wide. Reddit stops inline nesting too ("continue
       // this thread"), so normal threads never reach this branch.
+      const archiveParent = parentEl;
       let attach = parentEl;
       let visualDepth = parentEl ? (info.depth || 1) : 0;
       if (parentEl) {
@@ -4030,9 +4646,27 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       const target = attach ? childContainerOf(attach) : topLevelHost(container);
       if (!target) { orphan++; continue; }
 
+      // Comments behind "show more replies" are hidden by Reddit, not deleted.
+      // Never inject them: that made non-deleted comments appear and then dupe
+      // when Reddit rendered the real branch.  Wait for the user to expand the
+      // row, then scan what Reddit actually rendered and restore only the
+      // deleted placeholders (plus anything still missing once the row is gone).
+      // Gate on the archived parent, not only the depth-capped visual target,
+      // and keep it closed for a moment after a click while Reddit renders.
+      const gate = archiveParent ? (replyContainerOf(archiveParent) || target) : target;
+      if (!old && (branchLoading(gate) || hasMoreRowInBranch(gate, !archiveParent, moreCtx))) {
+        dbg.waitingMore = (dbg.waitingMore || 0) + 1;
+        continue;
+      }
+
       c.__depth = visualDepth;
       const node = makeInjectedNode(c, id, old);
-      if (!node) { S.gaveUp.add(id); continue; }
+      if (!node) {
+        // The body sanitized to nothing (for example only a stripped iframe).
+        // Retry later instead of dropping the id for the rest of the post.
+        S.attempts.set(id, Date.now() + 60000);
+        continue;
+      }
       node.__rrParent = attach;
       if (!old) {
         if (attach) node.setAttribute('data-ru-child', '1');
@@ -4052,13 +4686,18 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       if (pendingCount >= chunkSize) {
         flushPending();
         await sleep(0);
+        if (stale()) { dropPending(); return injected; }
       }
     }
+    if (stale()) { dropPending(); return injected; }
     flushPending();
     syncLastThreadChildren();
 
     if (injected) {
-      attachMediaFailureHandlers(container);
+      // Only restored subtrees, never the whole native thread: a native
+      // Reddit image failing used to be replaced with our "unavailable" box
+      // and avatars got error handlers they should not have.
+      container.querySelectorAll('[data-ru-injected]').forEach((n) => attachMediaFailureHandlers(n));
       attachAvatarFallbacks(container);
       idle(() => resolveRedgifs(container), 2500);
       syncGhostVisibility();
@@ -4080,7 +4719,10 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     if (capped > 0 && S.injectedWaves < 5) {
       S.injectedWaves++;
       S.threadScanned = false;
-      scheduleDeep();
+      // The normal scheduleDeep() gate requires hiddenHint >= scanMinHidden;
+      // after a wave that is only 1. Force the continuation or the remaining
+      // capped comments never get a second wave.
+      scheduleDeep(true);
     }
     return injected;
   }
@@ -4096,25 +4738,61 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       else groups.set(id, [node]);
     });
     let removed = 0;
+    const subtreeIds = (node) => {
+      const out = new Map();
+      if (!node || !node.querySelectorAll) return out;
+      out.set(node.getAttribute('data-ru-injected'), node);
+      node.querySelectorAll('[data-ru-injected]').forEach((d) => {
+        out.set(d.getAttribute('data-ru-injected'), d);
+      });
+      return out;
+    };
     for (const [id, nodes] of groups) {
-      let tracked = S.injected.get(id);
-      if (!tracked || !nodes.includes(tracked)) {
-        // A previously untracked (or detached-then-reattached) copy exists.
-        // Adopt it instead of injecting a second copy on the next pass.
-        tracked = nodes.find((n) => n.isConnected) || nodes[0];
-        S.injected.set(id, tracked);
-        S.injectAttempted.add(id);
-      }
-      if (nodes.length < 2) continue;
-      for (const node of nodes) {
-        if (node === tracked) continue;
-        // Removal of a stale ancestor copy must not orphan a tracked ghost
-        // that lives inside it; leave that rare shape for the next pass.
-        let holdsTracked = false;
-        for (const d of node.querySelectorAll('[data-ru-injected]')) {
-          if (S.injected.get(d.getAttribute('data-ru-injected')) === d) { holdsTracked = true; break; }
+      if (nodes.length < 2) {
+        const tracked = S.injected.get(id);
+        if (!tracked || !nodes.includes(tracked)) {
+          S.injected.set(id, nodes.find((n) => n.isConnected) || nodes[0]);
+          S.injectAttempted.add(id);
         }
-        if (holdsTracked) continue;
+        continue;
+      }
+      const connected = nodes.filter((n) => n.isConnected);
+      if (!connected.length) continue;
+      let tracked = S.injected.get(id);
+      // Prefer the tracked copy when it is connected, unless another connected
+      // duplicate contains it: removing the ancestor would delete the tracked
+      // copy, so the ancestor must win and descendants get remapped below.
+      let survivor = (tracked && tracked.isConnected && connected.includes(tracked)) ? tracked : null;
+      if (survivor) {
+        const outer = connected.find((n) => n !== survivor && n.contains(survivor));
+        if (outer) survivor = outer;
+      }
+      if (!survivor) {
+        // Otherwise keep the copy that owns the most restored descendants so
+        // removing a duplicate does not also delete a whole restored subtree.
+        survivor = connected.slice().sort((a, b) =>
+          (subtreeIds(b).size - subtreeIds(a).size))[0];
+      }
+      S.injected.set(id, survivor);
+      S.injectAttempted.add(id);
+      for (const node of connected) {
+        if (node === survivor) continue;
+        // Never remove a copy that contains the survivor itself.
+        if (node.contains(survivor)) continue;
+        // Tracked ghosts that lived only in the duplicate subtree either move
+        // to the survivor's matching id, or are dropped so a later pass can
+        // re-inject them in the right place.
+        const survivorIds = subtreeIds(survivor);
+        node.querySelectorAll('[data-ru-injected]').forEach((d) => {
+          const did = d.getAttribute('data-ru-injected');
+          if (!did || S.injected.get(did) !== d) return;
+          const alt = survivorIds.get(did);
+          if (alt) S.injected.set(did, alt);
+          else {
+            S.injected.delete(did);
+            S.injectAttempted.delete(did);
+          }
+        });
         const holder = node.parentElement;
         if (holder) markThreadParent(holder);
         node.remove();
@@ -4172,6 +4850,12 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     if (!originalView) {
       for (let i = S.splices.authors.length - 1; i >= 0; i--) {
         const s = S.splices.authors[i];
+        if (s.attr) {
+          // attribute-only splice (shreddit-post/shreddit-comment author)
+          if (!s.el || !s.el.isConnected) { S.splices.authors.splice(i, 1); continue; }
+          if (s.el.getAttribute(s.attr) !== s.newText) s.el.setAttribute(s.attr, s.newText);
+          continue;
+        }
         let el = s.el;
         if (!el || !el.isConnected) {
           const owner = s.id === 'post' ? postNode() : S.index.get(s.id);
@@ -4197,11 +4881,19 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
 
       for (let i = S.splices.titles.length - 1; i >= 0; i--) {
         const s = S.splices.titles[i];
+        if (s.attr) {
+          let owner = s.el;
+          if (!owner || !owner.isConnected) owner = postNode();
+          if (!owner) { S.splices.titles.splice(i, 1); continue; }
+          s.el = owner;
+          if (owner.getAttribute(s.attr) !== s.next) owner.setAttribute(s.attr, s.next);
+          continue;
+        }
         let el = s.el;
         if (!el || !el.isConnected) {
           const root = postNode();
           if (!root) { S.splices.titles.splice(i, 1); continue; }
-          el = postTitleEls(root).find((x) => isPlaceholderText(textOf(x)) || x.hasAttribute('data-ru-title-swapped')) || null;
+          el = postTitleEls(root).find((x) => isPlaceholderText(textOf(x)) || !normWS(textOf(x)) || x.hasAttribute('data-ru-title-swapped')) || null;
           if (!el) continue;
           s.el = el;
         }
@@ -4214,10 +4906,26 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     }
 
     for (const id of [...S.doneBodies]) {
-      const el = S.index.get(id);
-      if (!el || !el.isConnected) { S.doneBodies.delete(id); S.bodyOwner.delete(id); continue; }
+      const owner = S.bodyOwner.get(id);
+      const indexed = S.index.get(id);
       let present = false;
-      try { present = !!el.querySelector(`[data-ru-comment="${id}"]`); } catch (_e) { present = true; }
+      for (const el of [owner, indexed]) {
+        if (!el || !el.isConnected) continue;
+        try { present = !!el.querySelector(`[data-ru-comment="${id}"]`); } catch (_e) { present = true; }
+        if (present) { S.bodyOwner.set(id, el); break; }
+      }
+      // The block may still sit on an older duplicate root while S.index now
+      // points at a new one. Forgetting doneBodies in that case appended a
+      // second restored body; look for the block anywhere before resetting.
+      if (!present) {
+        try {
+          const block = document.querySelector(`[data-ru-comment="${id}"]`);
+          if (block) {
+            present = true;
+            S.bodyOwner.set(id, closestCommentRoot(block) || block.parentElement);
+          }
+        } catch (_e) { present = true; }
+      }
       if (!present) { S.doneBodies.delete(id); S.bodyOwner.delete(id); }
     }
 
@@ -4251,7 +4959,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     let n = 0;
     const root = postNode();
     if (root && root.getAttribute) {
-      for (const attr of ['comment-count', 'comment_count', 'data-comment-count', 'num_comments', 'num-comments']) {
+      for (const attr of ['comment-count', 'comment_count', 'data-comment-count', 'data-comments-count', 'num_comments', 'num-comments']) {
         const v = root.getAttribute(attr);
         const num = v && parseInt(String(v).replace(/[^\d]/g, ''), 10);
         if (num > 0) { n = num; break; }
@@ -4277,7 +4985,10 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
 
   function moreAffordance() {
     try {
-      return !!document.querySelector('shreddit-comment[data-more], shreddit-comment-more-comments, .morechildren, .more-replies, button.more-comments, [slot="more-comments"]');
+      return !!document.querySelector(
+        'shreddit-comment[data-more], shreddit-comment-more-comments, ' +
+        '.morechildren, .more-replies, button.more-comments, [slot="more-comments"]'
+      );
     } catch (_e) {
       return false;
     }
@@ -4296,18 +5007,48 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     if (force) return true;
     if (S.threadScanned) return false;
     if (Date.now() < (S.scanNext || 0)) return false;
+    // The archive is the only way to learn whether comments are missing from
+    // Reddit's DOM, so scan each post once even when the rendered/declared
+    // counts happen to agree. Later passes fall back to the hidden hint.
+    if (!S.deepAttempted) return true;
     return hiddenHint() >= CFG.scanMinHidden;
   }
 
-  function scheduleDeep() {
-    if (S.deepScheduled || S.threadScanned) return;
-    if (!deepScanWanted(false)) return;
+  function scheduleDeep(force) {
+    if (S.deepScheduled) return;
+    if (!force && (S.threadScanned || !deepScanWanted(false))) return;
     S.deepScheduled = true;
     clearTimeout(S.deepTimer);
-    S.deepTimer = setTimeout(() => {
+    const fire = () => {
+      // A pass in flight would swallow the deep flag (pass() would only set
+      // S.dirty), so wait for it to finish instead of losing the scan.
+      if (S.running) { S.deepTimer = setTimeout(fire, 1500); return; }
       S.deepScheduled = false;
-      if (!document.hidden) pass({ deep: true }).catch((e) => warn('deep pass failed', e));
-    }, DEVICE.lite ? 2200 : 1100);
+      // `force` here only bypasses the scan gates; it must not force a fresh
+      // archive download on every capped injection wave.
+      if (force || !document.hidden) pass({ deep: true }).catch((e) => warn('deep pass failed', e));
+    };
+    S.deepTimer = setTimeout(fire, DEVICE.lite ? 2200 : 1100);
+  }
+
+  // A partial tree/search response leaves threadScanned=false with a cooldown.
+  // No DOM mutation may follow that cooldown, which used to mean the retry
+  // never happened. Wake the scan after the cooldown a bounded number of times.
+  function scheduleScanRetry() {
+    if (S.scanTimer || S.scanRetries >= 4) return;
+    S.scanTimer = setTimeout(fireScanRetry, Math.max(10000, CFG.scanRetry));
+  }
+
+  function fireScanRetry() {
+    S.scanTimer = null;
+    if (S.running) { S.scanTimer = setTimeout(fireScanRetry, 3000); return; }
+    if (document.hidden) {
+      // Waiting for the tab must not consume a retry; wake again later.
+      S.scanTimer = setTimeout(fireScanRetry, 60000);
+      return;
+    }
+    S.scanRetries++;
+    pass({ deep: true }).catch((e) => warn('scan retry failed', e));
   }
 
   /* ────────────────────────── restore placeholders ───────────────────── */
@@ -4315,6 +5056,9 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
   async function restorePlaceholders(list) {
     const stats = { authors: 0, bodies: 0 };
     if (!list.length) return stats;
+    const gen = S.gen;
+    const pid = S.postId;
+    const stale = () => gen !== S.gen || S.postId !== pid;
 
     const need = list.filter((x) => {
       if (!S.archive || !S.archive.map) return true;
@@ -4328,21 +5072,37 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     });
     if (need.length) {
       const found = await fetchCommentsByIds(need.map((x) => x.id));
+      // A navigation during the request used to merge post A's comments into
+      // a fresh archive labelled with post B's id.
+      if (stale()) return stats;
       if (found.size) await mergeArchiveComments([...found.values()]);
+      if (stale()) return stats;
     }
 
     let budget = Date.now();
     for (const item of list) {
+      if (stale()) return stats;
       const c = S.archive && S.archive.map ? S.archive.map.get(item.id) : null;
       if (!c || !item.el.isConnected) {
-        S.attempts.set(item.id, Date.now() + 60000);
+        // Only back off when an archive actually exists and lacks the record.
+        // Backing off while no archive has been fetched yet delayed every
+        // placeholder for a minute after a failed by-id lookup, even though
+        // the thread archive arrived moments later.
+        if (!item.el.isConnected) continue;
+        if (S.archive && S.archive.map && S.archive.map.size) {
+          S.attempts.set(item.id, Date.now() + 60000);
+        }
         continue;
       }
       const r = restoreComment(item.el, c, { author: item.authorDeleted, body: item.bodyDeleted });
       stats.authors += r.authors;
       stats.bodies += r.bodies;
       if (r.authors || r.bodies) S.attempts.delete(item.id);
-      if (Date.now() - budget > CFG.idleBudgetMs) { await sleep(0); budget = Date.now(); }
+      if (Date.now() - budget > CFG.idleBudgetMs) {
+        await sleep(0);
+        if (stale()) return stats;
+        budget = Date.now();
+      }
     }
     return stats;
   }
@@ -4356,6 +5116,9 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     S.stats.commentAuthors += stats.commentAuthors;
     S.stats.commentBodies += stats.commentBodies;
     S.stats.injected += stats.injected;
+    for (const f of stats.failures) {
+      if (!S.stats.failures.includes(f)) S.stats.failures.push(f);
+    }
     if (stats.failures.length && !S.lastFailureAt) S.lastFailureAt = Date.now();
   }
 
@@ -4368,20 +5131,102 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     return ['·', TXT.none];
   }
 
+  // Shift-click / rescan: throw away every cache that could answer with the
+  // old answer, then run a forced deep pass. If a pass is already running, its
+  // generation becomes stale; the finally block below restarts a forced pass
+  // once it lets go of S.running (a plain pass() call here would be dropped).
+  function hardRescan() {
+    const pid = S.postId || currentPostId();
+    S.gen++;
+    Net.clear();
+    try { Health.map.clear(); } catch (_e) { }
+    if (pid) {
+      try {
+        Store.remove('post', pid);
+        Store.remove('archive', pid);
+      } catch (_e) { }
+    }
+    S.post = null;
+    S.archive = null;
+    S.archivePromise = null;
+    S.live = null;
+    S.threadScanned = false;
+    S.deepScheduled = false;
+    S.deepAttempted = false;
+    clearTimeout(S.deepTimer);
+    S.deepTimer = null;
+    S.scanNext = 0;
+    S.indexFullAt = 0;
+    S.verifyPending.clear();
+    S.injectedWaves = 0;
+    S.scanRetries = 0;
+    clearTimeout(S.scanTimer);
+    S.scanTimer = null;
+    if (S.running) {
+      S.pendingForce = true;
+      return Promise.resolve();
+    }
+    return pass({ force: true, deep: true });
+  }
+
   async function pass(opts = {}) {
     const pid = currentPostId();
     if (!pid) return;
     if (S.running) { S.dirty = true; return; }
-    if (pid !== S.postId) resetForPost(pid);
+    if (pid !== S.postId || S.postDetached) {
+      resetForPost(pid);
+      S.postDetached = false;
+      // Also cover a navigation that bypassed the history hooks.
+      if (!S.awaitingPostId && !postNode(true)) {
+        S.awaitingPostId = pid;
+        S.awaitTries = 0;
+      }
+    }
+
+    // While original view is active, do not rewrite Reddit's DOM or fetch
+    // archives. Doing so made titles/authors flip back under the "original"
+    // pill and kept appending title splices on every pass.
+    if (document.documentElement.classList.contains('ru-orig')) {
+      setStatus('O', TXT.original);
+      return;
+    }
+
+    // Right after an SPA navigation Reddit may not have swapped the post DOM
+    // yet. Restoring now would write post B's archive into post A's nodes.
+    // Wait for postNode(true) to see B; the mutation observer and the 500 ms /
+    // 1800 ms / 3500 ms nav retries keep trying.
+    if (S.awaitingPostId === pid) {
+      if (postNode(true)) {
+        S.awaitingPostId = null;
+        S.awaitTries = 0;
+      } else {
+        S.awaitTries++;
+        if (S.awaitTries > 8) {
+          // Odd layout with no pid markers: fall back rather than never restore.
+          S.awaitingPostId = null;
+          S.awaitTries = 0;
+        } else {
+          setStatus('…', TXT.checking);
+          schedule('await-dom', 700);
+          return;
+        }
+      }
+    }
 
     S.running = true;
     S.passes++;
     const stats = emptyStats();
+    const gen = S.gen;
+    // Every await below can span a client-side navigation. The generation
+    // token is the only safe way to keep a pass for post A from writing into
+    // post B (old post data, old title splices, old comment bodies).
+    const halted = () => gen !== S.gen || currentPostId() !== pid ||
+      document.documentElement.classList.contains('ru-orig');
 
     try {
       ensureStyle();
       const now = Date.now();
-      if (!S.index.size || opts.force || opts.deep || now - S.indexFullAt > 4000) {
+      if (!S.index.size || opts.force || opts.deep || S.injected.size || now - S.indexFullAt > 4000) {
         refreshIndex(document);
         S.indexFullAt = now;
       }
@@ -4395,6 +5240,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       const placeholders = collectPlaceholders();
       const canReach = !document.hidden || !!opts.force;
       const wantDeep = canReach && deepScanWanted(opts.force || opts.deep);
+      if (wantDeep) S.deepAttempted = true;
 
       if (!pst.any && !placeholders.length && !wantDeep) {
         if (!totalRestored()) setStatus('·', TXT.idle + ' · shift: rescan');
@@ -4406,6 +5252,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       if (pst.any) {
         try {
           const post = await fetchPost(pid);
+          if (halted()) return;
           if (post) {
             const r = restorePost(post, pst);
             stats.postText += r.postText;
@@ -4415,6 +5262,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
             stats.failures.push('post');
           }
         } catch (e) {
+          if (halted()) return;
           S.lastError = e;
           stats.failures.push('post');
         }
@@ -4423,10 +5271,12 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       if (placeholders.length) {
         try {
           const r = await restorePlaceholders(placeholders);
+          if (halted()) return;
           stats.commentAuthors += r.authors;
           stats.commentBodies += r.bodies;
           if (!r.authors && !r.bodies && S.lookupFailed) stats.failures.push('comments');
         } catch (e) {
+          if (halted()) return;
           S.lastError = e;
           stats.failures.push('comments');
         }
@@ -4434,50 +5284,128 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
 
       if (wantDeep) {
         try {
-          const arch = await fetchArchiveThread(pid);
+          const arch = await fetchArchiveThread(pid, { force: !!opts.force });
+          if (halted()) return;
           if (!arch || (arch.pid && arch.pid !== pid)) {
             stats.failures.push('archive');
             S.scanNext = Date.now() + CFG.scanRetry;
+            scheduleScanRetry();
           } else {
             const still = collectPlaceholders();
             if (still.length) {
               const r = await restorePlaceholders(still);
+              if (halted()) return;
               stats.commentAuthors += r.authors;
               stats.commentBodies += r.bodies;
             }
             const n = await injectMissing(pid);
+            if (halted()) return;
             if (n) { stats.injected += n; S.hadInjections = true; }
-            S.threadScanned = true;
+            // A partial tree/search/pullpush response must not permanently
+            // close the deep scan. Keep it open for a later retry, and keep it
+            // open while injectMissing has another capped wave queued.
+            if (!arch.threadLoaded) stats.failures.push('archive');
+            S.threadScanned = arch.complete !== false && arch.threadLoaded !== false && !S.deepScheduled;
+            if (!S.threadScanned) {
+              S.scanNext = Date.now() + CFG.scanRetry;
+              scheduleScanRetry();
+            }
           }
         } catch (e) {
+          if (halted()) return;
           S.lastError = e;
           stats.failures.push('archive');
           S.scanNext = Date.now() + CFG.scanRetry;
+          scheduleScanRetry();
         }
       } else if (!S.threadScanned) {
         scheduleDeep();
       }
 
+      if (halted()) return;
+      syncMoreRowThreads();
       accumulate(stats);
       const [sign, title] = summaryStatus(stats);
-      setStatus(sign, title);
+      if (document.documentElement.classList.contains('ru-orig')) setStatus('O', TXT.original);
+      else setStatus(sign, title);
     } catch (e) {
+      if (halted()) return;
       S.lastError = e;
       warn(e);
       setStatus('×', TXT.error);
     } finally {
       S.running = false;
-      if (S.dirty) { S.dirty = false; schedule('dirty'); }
+      if (S.pendingForce) {
+        S.pendingForce = false;
+        pass({ force: true, deep: true }).catch((e) => warn('forced pass failed', e));
+      } else if (S.dirty) {
+        S.dirty = false;
+        schedule('dirty');
+      }
     }
   }
 
   function resetForPost(pid) {
-    document.querySelectorAll('[data-ru-injected]').forEach((n) => {
-      if (n.getAttribute('data-ru-post') !== pid) n.remove();
+    // Revert every recorded splice before dropping the records. If Reddit
+    // reuses the post/comment nodes across an SPA navigation, leaving the
+    // restored text behind with no splice record made the original view
+    // impossible to recover and let old titles leak into the next post.
+    for (const swap of S.splices.authors) {
+      const el = swap.el;
+      if (!el || !el.isConnected) continue;
+      // Only undo our own value. Reddit may have already reused this node for
+      // the next post with fresh text; reverting that would write the previous
+      // post's author over it.
+      if (swap.attr) {
+        if (el.getAttribute(swap.attr) === swap.newText) el.setAttribute(swap.attr, swap.origText);
+        continue;
+      }
+      if (swap.newText != null && normWS(el.textContent) !== normWS(swap.newText)) {
+        // Reddit already replaced our text; just drop our markers.
+        el.removeAttribute('data-ru-author-swapped');
+        el.removeAttribute('data-ru-author-name');
+        continue;
+      }
+      el.textContent = swap.origText;
+      if (swap.origHref) el.setAttribute('href', swap.origHref);
+      else el.removeAttribute('href');
+      if (swap.origClass != null) el.className = swap.origClass;
+      if (swap.origAuthorAttr != null) el.setAttribute('author', swap.origAuthorAttr);
+      el.removeAttribute('data-ru-author-swapped');
+      el.removeAttribute('data-ru-author-name');
+      if (!swap.origClass || String(swap.origClass).indexOf('ru-author-link') === -1) {
+        el.classList.remove('ru-author-link');
+      }
+    }
+    for (const swap of S.splices.titles) {
+      const el = swap.el;
+      if (!el || !el.isConnected) continue;
+      if (swap.attr) {
+        if (el.getAttribute(swap.attr) === swap.next) el.setAttribute(swap.attr, swap.orig);
+      } else if (normWS(el.textContent) === normWS(swap.next)) {
+        el.textContent = swap.orig;
+      }
+      el.removeAttribute('data-ru-title-swapped');
+      el.removeAttribute('data-ru-title-restored');
+      if (el.getAttribute('data-ru-kind') === 'title') el.removeAttribute('data-ru-kind');
+    }
+
+    // Remove all restored DOM, not only nodes tagged with another post id.
+    // Post body/media blocks and empty top wrappers had no data-ru-post, so a
+    // reused post node could keep a stale restored body and suppress the new
+    // one.
+    document.querySelectorAll('.ru-restored-block, [data-ru-injected], .ru-inj, .ru-inj-top, [data-ru-restored]').forEach((n) => {
+      if (n && n.parentNode) n.remove();
     });
+    document.querySelectorAll('[data-ru-placeholder]').forEach((n) => n.removeAttribute('data-ru-placeholder'));
 
     S.postId = pid;
     S.gen++;
+    oldDocCache = null;
+    S.view = 'restored';
+    document.documentElement.classList.remove('ru-orig');
+    S.postLookupFailed = false;
+    S.lookupFailed = false;
     S.index.clear();
     S.injected.clear();
     S.injectedParents.clear();
@@ -4501,8 +5429,18 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       S.stripROSize = null;
     }
     bindStripResizeObserver();
+    // The intersection observer retained every comment element from every
+    // visited post (strong refs). Recreate it per post so detached threads can
+    // be collected and stale observations cannot fire on the new DOM.
+    if (S.stripIO) {
+      try { S.stripIO.disconnect(); } catch (_e) { }
+      S.stripIO = null;
+      S.stripIOMap = null;
+      bindStripEndObserver();
+    }
     S.lineParents.clear();
     S.lineWasHidden.clear();
+    S.moreLoading.clear();
     S.doneBodies.clear();
     S.doneAuthors.clear();
     S.bodyOwner.clear();
@@ -4523,6 +5461,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     S.doneCheckedAt = 0;
     S.threadScanned = false;
     S.deepScheduled = false;
+    S.deepAttempted = false;
     S.scanNext = 0;
     S.declared = 0;
     S.lastError = null;
@@ -4540,12 +5479,57 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     S.deepTimer = null;
     clearTimeout(S.verifyTimer);
     S.verifyTimer = null;
+    clearTimeout(S.scanTimer);
+    S.scanTimer = null;
+    S.scanRetries = 0;
+    for (const t of S.navTimers) clearTimeout(t);
+    S.navTimers = [];
   }
 
   /* ──────────────────────────────── view ─────────────────────────────── */
 
   function toggleView() {
     setView(!document.documentElement.classList.contains('ru-orig'));
+  }
+
+  function applyViewThreadlines(showOriginal) {
+    if (isOldRedditDoc()) return;
+    if (showOriginal) {
+      for (const [owner, container] of [...S.lineParents]) {
+        if (owner && owner.classList && !owner.classList.contains('ru-inj')) {
+          const line = stripLineOf(owner);
+          if (line) {
+            line.classList.remove('ru-line-shown');
+            if (S.lineWasHidden.has(owner)) line.classList.add('hidden');
+          }
+          owner.classList.remove('ru-has-restored-kids');
+        }
+        if (container && container.children) {
+          for (const kid of container.children) {
+            if (!kid.classList) continue;
+            kid.classList.remove('ru-last-thread-child', 'ru-strip-ended', 'ru-branch-mask');
+            if (kid.tagName === 'SHREDDIT-COMMENT') {
+              const branch = nativeBranchlineOf(kid);
+              if (branch) branch.classList.remove('ru-branch-off');
+            }
+          }
+          resetStripEnd(container);
+        }
+      }
+      // Containers whose owner stopped being tracked still carry our classes.
+      for (const n of document.querySelectorAll('.ru-last-thread-child, .ru-strip-ended, .ru-branch-mask, .ru-branch-off')) {
+        n.classList.remove('ru-last-thread-child', 'ru-strip-ended', 'ru-branch-mask', 'ru-branch-off');
+      }
+      return;
+    }
+    // Back to restored: re-assert every parent line and its physical end.
+    for (const [owner, container] of [...S.lineParents]) {
+      if (owner && owner.isConnected && container && container.isConnected) {
+        markThreadParent(container);
+        markLastThreadChild(container, true);
+      }
+    }
+    syncLastThreadChildren();
   }
 
   function setView(showOriginal) {
@@ -4555,19 +5539,28 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     for (const swap of S.splices.authors) {
       const el = swap.el;
       if (!el || !el.isConnected) continue;
+      if (swap.attr) {
+        el.setAttribute(swap.attr, showOriginal ? swap.origText : swap.newText);
+        continue;
+      }
       if (showOriginal) {
         el.textContent = swap.origText;
         if (swap.origHref) el.setAttribute('href', swap.origHref);
         else el.removeAttribute('href');
         if (swap.origClass != null) el.className = swap.origClass;
+        if (swap.origAuthorAttr != null) el.setAttribute('author', swap.origAuthorAttr);
       } else {
         el.textContent = swap.newText;
         if (swap.newHref) el.setAttribute('href', swap.newHref);
+        el.classList.add('ru-author-link');
+        if (swap.newAuthorAttr != null) el.setAttribute('author', swap.newAuthorAttr);
       }
     }
 
     for (const swap of S.splices.titles) {
-      if (swap.el && swap.el.isConnected) swap.el.textContent = showOriginal ? swap.orig : swap.next;
+      if (!swap.el || !swap.el.isConnected) continue;
+      if (swap.attr) swap.el.setAttribute(swap.attr, showOriginal ? swap.orig : swap.next);
+      else swap.el.textContent = showOriginal ? swap.orig : swap.next;
     }
 
     for (const fold of document.querySelectorAll('[data-ru-fold-hidden]')) {
@@ -4575,8 +5568,13 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       else fold.style.setProperty('display', 'none', 'important');
     }
 
+    applyViewThreadlines(!!showOriginal);
+
     setStatus(showOriginal ? 'O' : '✓',
       showOriginal ? TXT.original : TXT.hint(totalRestored()));
+    // Toggling back to restored should fill anything that was skipped while
+    // original view was active.
+    if (!showOriginal) schedule('view-restored', 180);
   }
 
   /* ─────────────────────────── scheduling / IO ────────────────────────── */
@@ -4599,6 +5597,27 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       for (const m of mutations) {
         if (m.type !== 'childList') continue;
         if (m.target && m.target !== document.body) invalidateStateCache(m.target);
+
+        // Keep a clicked row's branch closed until Reddit's own mutations
+        // settle.  Ignore our own inserted nodes, otherwise restoring one
+        // archive comment would re-block its siblings.
+        if (S.moreLoading.size) {
+          let foreign = false;
+          for (const n of m.addedNodes) {
+            if (!isEl(n)) continue;
+            if (n.hasAttribute && (n.hasAttribute('data-ru-injected') || n.hasAttribute('data-ru-comment') ||
+              n.hasAttribute('data-ru-restored'))) continue;
+            foreign = true;
+            touchMoreLoading(n);
+          }
+          for (const n of m.removedNodes) {
+            if (!isEl(n)) continue;
+            if (n.hasAttribute && n.hasAttribute('data-ru-injected')) continue;
+            if (n.classList && n.classList.contains('ru-inj')) continue;
+            foreign = true;
+          }
+          if (foreign) touchMoreLoading(m.target);
+        }
 
         if ((S.injected.size || S.doneBodies.size) && m.removedNodes && m.removedNodes.length) {
           for (const n of m.removedNodes) {
@@ -4636,10 +5655,28 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
 
     const onChange = () => {
       const pid = currentPostId();
-      if (pid !== S.postId) {
+      if (!pid) {
+        // Reddit writes intermediate history entries without a post id while
+        // opening/navigating. resetForPost(null) used to delete every ghost on
+        // those writes. Only mark a real departure; the next pass for a post
+        // will do a full reset because postDetached is set.
+        if (!/\/comments\//i.test(location.pathname)) S.postDetached = true;
+        return;
+      }
+      if (pid !== S.postId || S.postDetached) {
         resetForPost(pid);
-        setTimeout(() => pass({}).catch(() => { }), 500);
-        setTimeout(() => pass({}).catch(() => { }), 1800);
+        S.postDetached = false;
+        S.awaitingPostId = pid;
+        S.awaitTries = 0;
+        // Keep both retries reachable for a client-side navigation that
+        // renders slowly, and clear them on the next reset so they cannot fire
+        // into a different post.
+        for (const t of S.navTimers) clearTimeout(t);
+        S.navTimers = [
+          setTimeout(() => pass({}).catch(() => { }), 500),
+          setTimeout(() => pass({}).catch(() => { }), 1800),
+          setTimeout(() => pass({}).catch(() => { }), 3500)
+        ];
       }
     };
 
@@ -4658,6 +5695,44 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     }
   }
 
+  // When a partial archive leaves a "more replies" row visible, Reddit owns
+  // the load.  Scan again after the click so the freshly rendered comments are
+  // indexed and any deleted ones among them are restored in place.
+  function bindMoreWatchers() {
+    document.addEventListener('click', (ev) => {
+      if (isOldRedditDoc()) return;
+      const hit = ev.target && ev.target.closest ? ev.target.closest(MORE_ROW_QUERY) : null;
+      // The live loader's button has no class; its parent faceplate-partial is
+      // the row.  isInlineMoreRow rejects "continue this thread" and unrelated
+      // partials, so a media/avatar click is ignored.
+      const t = hit && isInlineMoreRow(hit) ? hit : null;
+      if (!t) return;
+      if (isContinueThreadLink(t)) return;
+      // Keep injection closed while Reddit removes this row and renders the
+      // branch, so an archived comment cannot appear as a ghost in between.
+      const loadContainer = rowReplyContainer(t);
+      if (loadContainer) {
+        const now = Date.now();
+        S.moreLoading.set(loadContainer, { exp: now + 1500, until: now + 8000 });
+      }
+      // A quick pass restores any deleted placeholders Reddit rendered.  A
+      // deep pass is also needed: after the row disappears, comments that are
+      // still absent are the ones only the archive has.  Delay it so Reddit's
+      // branch has actually rendered; injecting during its loading state is
+      // what produced the duplicate ghosts this replaces.
+      schedule('more-clicked', 700);
+      const deep = setTimeout(() => {
+        S.navTimers = S.navTimers.filter((x) => x !== deep);
+        scheduleDeep(true);
+      }, 900);
+      const late = setTimeout(() => {
+        S.navTimers = S.navTimers.filter((x) => x !== late);
+        scheduleDeep(true);
+      }, 3200);
+      S.navTimers.push(deep, late);
+    }, true);
+  }
+
   /* ───────────────────────────────── boot ─────────────────────────────── */
 
   function boot() {
@@ -4669,6 +5744,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
     watchTheme();
     setStatus('·', TXT.starting);
     bindCollapseWatchers();
+    bindMoreWatchers();
     bindGallery();
     hookNavigation();
     startObserver();
@@ -4712,11 +5788,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       };
     },
     rescan() {
-      S.threadScanned = false;
-      S.scanNext = 0;
-      S.verifyPending.clear();
-      S.injectedWaves = 0;
-      return pass({ force: true, deep: true });
+      return hardRescan();
     },
     pass,
     setView,
@@ -4725,7 +5797,7 @@ shreddit-comment.ru-has-restored-kids>details>.comment-main-grid>#comment-childr
       sanitizeHTML, bodyHTMLFrom, normalizeMediaURL, mediaCandidates, mediaHTML, parseLiveJSON,
       CFG, S, childContainerOf, injectMissing, collectPlaceholders, refreshIndex,
       declaredCommentCount, hiddenHint, probeExists, ensureLive, pass, resetForPost, measureReplyTree,
-      markLastThreadChild, sweepVisibleStrips
+      markLastThreadChild, lastStripChild, sweepVisibleStrips
     }
   };
 

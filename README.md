@@ -4,7 +4,7 @@
 
 Reddit Restore is a userscript that brings deleted or removed Reddit content back into the thread you are already reading: post text, comments, usernames, avatars, images, galleries, GIFs, and videos.
 
-It reads public archives (Arctic Shift first, PullPush fallback) and rebuilds missing content in place, keeping the thread's real nesting and Reddit's native look.
+It reads public archives (Arctic Shift first, PullPush fallback) and rebuilds missing content in place, keeping the thread's real nesting and Reddit's native layout.
 
 ## Install
 
@@ -29,14 +29,23 @@ If media is gone from its original host, the script shows the archived source li
 - Finds deleted or removed placeholders in the live thread.
 - Fetches the archived post and comment tree from Arctic Shift; falls back to PullPush.
 - Rebuilds only the missing comments, matches native nesting, and deduplicates by thing ID.
+- Leaves comments hidden behind "show more replies" alone until you expand that row, then restores only the deleted comments in the loaded branch. The row and its native threadline stay visible.
 - Caches results locally for six hours. Shift-click the status pill to clear the cache and rescan.
 - Works on new Reddit (`www`, `new`, `sh`) and old Reddit.
 
 There is no account, Reddit API key, or tracking. Requests go only to the archive and media hosts listed in the userscript metadata.
 
-## Screenshots
+## Showcase
 
-Restored content gets a red border and a `↺` badge. Everything else stays native to the Reddit UI you are using.
+![Reddit Restore: one thread, before and after](screenshots/reddit-restore-before-after.svg)
+
+Deleted and removed placeholders become restored text, media and author, with the red highlight that marks restored content.
+
+![Reddit Restore: archive lookup pipeline](screenshots/reddit-restore-archive-flow.svg)
+
+How a thread is scanned: detect the missing content, query Arctic Shift, fall back to PullPush and Reddit's .json, then rebuild and inject in place.
+
+Restored content is marked with a red/orange left border, a light tint, a `↺` label and a `↺` badge, so you can tell it apart from live content at a glance.
 
 ### New Reddit
 
@@ -58,6 +67,7 @@ Restored content gets a red border and a `↺` badge. Everything else stays nati
 ## Limitations
 
 - Only content that exists in public archives can be restored.
+- Comments hidden behind "show more replies" are not restored until you expand that row; the script restores them in place after Reddit loads the branch.
 - Archives can lag or miss very recent removals. Retry later or shift-click to rescan.
 - Some media is gone from the original host. The script links to the archived source when possible.
 - Reddit layout changes can affect rendering. Open an issue with the thread link if something looks wrong.
